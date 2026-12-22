@@ -1,4 +1,6 @@
 // Pure parts of DatabaseInterface: Query\Generator SQL, Query\Utilities, Query\Compatibility and mysqli escaping.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { strcasecmp, strnatcasecmp } from './php-compare.ts';
 import { htmlspecialchars } from '../twig/php.ts';
 import { backquote, escapeMysqlWildcards } from '../twig/sanitize.ts';
@@ -16,8 +18,32 @@ const escapes: Record<string, string> = {
 	'\u{1A}': String.raw`\Z`,
 };
 
-/** mysqli::real_escape_string() for a utf8mb4 connection without NO_BACKSLASH_ESCAPES. */
+/** What escaping needs to know about the request's link, which PHP keeps on the mysqli object. */
+interface LinkState {
+	noBackslashEscapes: boolean;
+}
+
+// One isolate serves many requests at once, so the mode of one request's server must not reach another's queries.
+const linkState = new AsyncLocalStorage<LinkState>();
+
+/** Runs one request with its own link state. */
+export function withLinkState<T>(run: () => T): T {
+	return linkState.run({ noBackslashEscapes: false }, run);
+}
+
+/** Records whether the server reported NO_BACKSLASH_ESCAPES for the current request's link. */
+export function setNoBackslashEscapes(enabled: boolean): void {
+	const state = linkState.getStore();
+	if (state !== undefined) {
+		state.noBackslashEscapes = enabled;
+	}
+}
+
+/** mysqli::real_escape_string() for a utf8mb4 connection. */
 export function escapeString(value: string): string {
+	if (linkState.getStore()?.noBackslashEscapes) {
+		return value.replaceAll('\'', '\'\'');
+	}
 	return Array.from(value, character => escapes[character] ?? character).join('');
 }
 

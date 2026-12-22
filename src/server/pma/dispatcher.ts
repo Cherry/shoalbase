@@ -1,6 +1,6 @@
 import type { APIContext } from 'astro';
 
-import { currentDatabaseAndTable } from '~/lib/pma/dbi-sql';
+import { currentDatabaseAndTable, withLinkState } from '~/lib/pma/dbi-sql';
 import { Message } from '~/lib/pma/message';
 import {
 	type PmaRequest,
@@ -150,7 +150,7 @@ const dispatchRequest = async (astro: APIContext): Promise<Response> => {
 
 /** phpMyAdmin's front controller: index.php?route=... */
 export const dispatch = async (astro: APIContext): Promise<Response> => {
-	const response = await dispatchRequest(astro);
+	const response = await withLinkState(() => dispatchRequest(astro));
 	const { session, sessionId, cookieLines } = astro.locals;
 	if (session && sessionId !== undefined) {
 		await saveSession(sessionId, session);
