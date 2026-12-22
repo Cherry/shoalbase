@@ -19,9 +19,11 @@ import {
 	getTableIndexesSql,
 	isSystemSchema,
 	parseServerVersion,
+	setNoBackslashEscapes,
 	usortComparison,
 	validIdentifier,
 	versionToInt,
+	withLinkState,
 } from './dbi-sql.ts';
 
 const routeUrl = (route: string): string => `index.php?route=${route}`;
@@ -167,5 +169,30 @@ describe('current database and table', () => {
 	it('ignores the table without a valid database', () => {
 		expect(currentDatabaseAndTable('', 'players')).toEqual({ db: '', table: '' });
 		expect(currentDatabaseAndTable('customer_db', 'bad ')).toEqual({ db: 'customer_db', table: '' });
+	});
+});
+
+describe('escaping under NO_BACKSLASH_ESCAPES', () => {
+	it('doubles quotes and keeps everything else, as real_escape_string() does', () => {
+		withLinkState(() => {
+			setNoBackslashEscapes(true);
+			expect(escapeString(String.raw`C:\dir O'Brien "x"`)).toBe(String.raw`C:\dir O''Brien "x"`);
+			setNoBackslashEscapes(false);
+			expect(escapeString(String.raw`C:\dir O'Brien`)).toBe(String.raw`C:\\dir O\'Brien`);
+		});
+	});
+
+	it('keeps the mode of concurrent requests apart', async () => {
+		const escapeWith = (enabled: boolean) => withLinkState(async () => {
+			setNoBackslashEscapes(enabled);
+			await Promise.resolve();
+			return escapeString('\'');
+		});
+		expect(await Promise.all([escapeWith(true), escapeWith(false)])).toEqual(['\'\'', String.raw`\'`]);
+	});
+
+	it('uses the server default outside a request', () => {
+		setNoBackslashEscapes(true);
+		expect(escapeString('\'')).toBe(String.raw`\'`);
 	});
 });

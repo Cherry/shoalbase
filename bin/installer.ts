@@ -43,13 +43,31 @@ export function serverEntry({ host, port, ssl, pin }: { host: string; port: numb
 	return entry;
 }
 
+/** Reads a typed port, 3306 when left empty; undefined when it is not a valid port. */
+export function parsePort(answer: string): number | undefined {
+	if (answer === '') {
+		return 3306;
+	}
+	const port = Number(answer);
+	if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+		return port;
+	}
+}
+
 /** Upgrades a MySQL connection to TLS and returns the base64 SHA-256 SPKI pin of the certificate it presents. */
 export function pinFor(host: string, port: number): Promise<PresentedCertificate> {
 	return new Promise((resolve, reject) => {
 		const plain = net.connect({ host, port, timeout: 8000 });
 		plain.once('timeout', () => plain.destroy(new Error('timed out')));
 		plain.once('error', reject);
+		// A server can hang up without an error, which would otherwise leave this pending forever.
+		plain.once('close', () => reject(new Error('the server closed the connection')));
 		plain.once('data', (greeting: Buffer) => {
+			// Anything but a protocol 10 greeting is an error packet, such as "Host is not allowed to connect", or not MySQL at all.
+			if (greeting[4] !== 10) {
+				plain.destroy(new Error('the server did not send a MySQL greeting'));
+				return;
+			}
 			const version = greeting.subarray(5, greeting.indexOf(0, 5)).toString();
 			const request = Buffer.alloc(36);
 			request.writeUIntLE(32, 0, 3);

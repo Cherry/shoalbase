@@ -115,5 +115,6 @@ describe('zlibDeflateRaw', () => {
 		const output = zlibDeflateRaw(Uint8Array.from({ length: 1_000_000 }, () => 0x61 + (next() & 3)));
 		expect(output.length).toBe(292705);
 		expect(md5(output)).toBe('19526ed0fb3d95f035da73b58fb8824d');
-	});
+		// Coverage instrumentation makes a megabyte of input several times slower, close to the default limit on a busy machine.
+	}, 30000);
 });

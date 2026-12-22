@@ -17,6 +17,7 @@ import {
 	getTableCondition,
 	getTableIndexesSql,
 	parseServerVersion,
+	setNoBackslashEscapes,
 	usortComparison,
 } from '../../../lib/pma/dbi-sql.ts';
 import { FieldMetadata, MysqlType } from '../../../lib/pma/field-metadata.ts';
@@ -51,6 +52,7 @@ export class DbiQueryError extends Error {
 }
 
 const BINARY_CHARSET = 63;
+const SERVER_STATUS_NO_BACKSLASH_ESCAPES = 512;
 
 // JSON arrives with the binary charset but is UTF-8 text, which PHP treats as an ordinary string.
 function decodeValue(value: Buffer | null, field: FieldPacket): DbiValue {
@@ -320,6 +322,8 @@ export class DatabaseInterface {
 		}
 		if (!Array.isArray(rows)) {
 			const header = rows as ResultSetHeader;
+			// Every OK packet carries the flag, so postConnect()'s SET NAMES reports it before any value is escaped.
+			setNoBackslashEscapes((header.serverStatus & SERVER_STATUS_NO_BACKSLASH_ESCAPES) !== 0);
 			return { rows: [], fields: [], affectedRows: header.affectedRows, warningCount: header.warningStatus };
 		}
 		const fieldList = (columns ?? []) as FieldPacket[];

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { DatabaseInterface, DbiQueryError } from './dbi.ts';
 import { createConfig } from '../../../lib/pma/config.ts';
+import { withLinkState } from '../../../lib/pma/dbi-sql.ts';
 import { MysqlType } from '../../../lib/pma/field-metadata.ts';
 
 import type { Connection } from 'mysql2/promise';
@@ -12,7 +13,7 @@ interface FakeField {
 	characterSet?: number;
 }
 
-type Answer = { fields: FakeField[]; rows: (string | Buffer | null)[][]; } | { affectedRows: number; } | { errno: number; message: string; };
+type Answer = { fields: FakeField[]; rows: (string | Buffer | null)[][]; } | { affectedRows: number; serverStatus?: number; } | { errno: number; message: string; };
 
 const field = (name: string, columnType: number = MysqlType.VAR_STRING, characterSet = 45): FakeField => {
 	return { name, columnType, characterSet };
@@ -28,7 +29,7 @@ function fakeConnection(answers: Record<string, Answer>): { connection: Connecti
 			throw Object.assign(new Error(answer.message), { errno: answer.errno, sqlMessage: answer.message });
 		}
 		if ('affectedRows' in answer) {
-			return [{ affectedRows: answer.affectedRows, warningStatus: 0 }, undefined];
+			return [{ affectedRows: answer.affectedRows, serverStatus: answer.serverStatus ?? 2, warningStatus: 0 }, undefined];
 		}
 		const rows = answer.rows.map(row => row.map(value => (typeof value === 'string' ? Buffer.from(value) : value)));
 		const fields = answer.fields.map((item) => {
@@ -68,6 +69,21 @@ describe('DatabaseInterface', () => {
 		expect(dbi.getVersion()).toBe(80413);
 		expect(dbi.isMySql()).toBe(true);
 		expect(dbi.collationConnection).toBe('utf8mb4_unicode_ci');
+	});
+
+	it('escapes for the sql_mode the server reports, also after it changes', async () => {
+		const noBackslashEscapes = { affectedRows: 0, serverStatus: 2 | 512 };
+		const { dbi } = createDbi({
+			'SET NAMES \'utf8mb4\' COLLATE \'utf8mb4_general_ci\';': noBackslashEscapes,
+			'SET lc_messages = \'en_US\';': noBackslashEscapes,
+			'SET collation_connection = \'utf8mb4_unicode_ci\';': noBackslashEscapes,
+		});
+		await withLinkState(async () => {
+			await dbi.connect();
+			expect(dbi.escapeString('O\'Brien')).toBe('O\'\'Brien');
+			await dbi.query('SET sql_mode = \'\'');
+			expect(dbi.escapeString('O\'Brien')).toBe(String.raw`O\'Brien`);
+		});
 	});
 
 	it('returns values as mysqli does: strings, NULL, binary as byte strings and JSON as text', async () => {

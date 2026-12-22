@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories:
+      - /
+      - /website
+    schedule:
+      interval: weekly
+    # Security updates only; they are not counted against this limit.
+    open-pull-requests-limit: 0
+    # The Worker bundles its devDependencies, so their fixes need a release to reach `npx shoalbase`.
+    commit-message:
+      prefix: fix
+      prefix-development: fix
+      include: scope
