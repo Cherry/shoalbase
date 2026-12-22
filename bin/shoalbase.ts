@@ -10,7 +10,12 @@ import { createInterface } from 'node:readline/promises';
 
 // A named JSON import lets the bundler inline just the version; Node cannot run it unbundled, so try the installer with `npm run build:bin`.
 import { version } from '../package.json' with { type: 'json' };
-import { pinFor, releaseRef, serverEntry } from './installer.ts';
+import {
+	parsePort,
+	pinFor,
+	releaseRef,
+	serverEntry,
+} from './installer.ts';
 
 import type { ServerEntry } from './installer.ts';
 import type { Interface } from 'node:readline/promises';
@@ -56,7 +61,11 @@ async function askServer(ask: Ask): Promise<ServerEntry | undefined> {
 	if (host === '') {
 		return;
 	}
-	const port = Number(await ask('Port (3306): ') || 3306);
+	let port = parsePort(await ask('Port (3306): '));
+	while (port === undefined) {
+		console.log('Enter a port from 1 to 65535.');
+		port = parsePort(await ask('Port (3306): '));
+	}
 	const ssl = /^y/i.test(await ask('Connect over TLS? (y/N): '));
 	if (!ssl) {
 		return serverEntry({ host, port, ssl });
@@ -71,7 +80,13 @@ async function askServer(ask: Ask): Promise<ServerEntry | undefined> {
 		return serverEntry({ host, port, ssl });
 	}
 	// MySQL's self-signed certificate is trusted by pinning its key.
-	const presented = await pinFor(host, port);
+	let presented;
+	try {
+		presented = await pinFor(host, port);
+	} catch (error) {
+		console.log(`Could not read the certificate of ${host}:${port}: ${error instanceof Error ? error.message : String(error)}. Check the server, then add it again.`);
+		return;
+	}
 	console.log(`It presents ${presented.subject.replaceAll('\n', ' ')}, key pin ${presented.pin}`);
 	if (!/^y/i.test(await ask('Trust this certificate? (y/N): '))) {
 		console.log('Skipped. Check the certificate on the server, then add it again.');
