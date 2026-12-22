@@ -30,6 +30,17 @@ type TlsCallback = (error?: Error) => void;
 
 const identityError = (message: string): Error => Object.assign(new Error(message), { code: 'HANDSHAKE_SSL_ERROR' });
 
+const refuseAuthPlugin = () => () => {
+	throw identityError('The MariaDB server asked for a login method that cannot prove its TLS certificate.');
+};
+
+// These send the password itself over TLS, which an unpinned server must not get before MariaDB's proof has checked out.
+const PROOF_ONLY_AUTH_PLUGINS = {
+	sha256_password: refuseAuthPlugin,
+	caching_sha2_password: refuseAuthPlugin,
+	mysql_clear_password: refuseAuthPlugin,
+};
+
 interface AuthScreen {
 	scramble: Bytes;
 	certificate: Bytes;
@@ -211,6 +222,7 @@ class WorkerSocketStream extends Duplex {
 
 export const connectFromWorker: MysqlConnector = (settings: ConnectionSettings) => new Promise<Connection>((resolve, reject) => {
 	const stream = new WorkerSocketStream(settings);
+	const needsProof = settings.ssl && !settings.pin;
 	const connection = createConnection({
 		host: settings.host,
 		port: settings.port,
@@ -221,6 +233,9 @@ export const connectFromWorker: MysqlConnector = (settings: ConnectionSettings) 
 		connectTimeout: CONNECT_TIMEOUT_MS,
 		disableEval: true,
 		flags: MYSQLI_FLAGS,
+		authPlugins: needsProof ? PROOF_ONLY_AUTH_PLUGINS : undefined,
+		// MySQL 8 accounts cannot sign in without TLS otherwise; PHP's mysqlnd fetches the key by itself too.
+		allowPublicKeyRetrieval: !settings.ssl,
 	});
 	// eslint-disable-next-line antislop/no-chained-type-assertions -- mysql2's typings omit the internal startTLS() that is replaced here to upgrade the Worker socket.
 	(connection as unknown as { startTLS: (onSecure: TlsCallback) => void; }).startTLS = async (onSecure) => {
@@ -254,4 +269,5 @@ export const connectWithMysql2: MysqlConnector = settings => createPromiseConnec
 	ssl: settings.ssl ? {} : undefined,
 	disableEval: true,
 	flags: MYSQLI_FLAGS,
+	allowPublicKeyRetrieval: !settings.ssl,
 });
