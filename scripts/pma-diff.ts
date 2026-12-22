@@ -20,7 +20,7 @@ const CONTEXT_LINES = 3;
 const byText = (left: string, right: string) => (left < right ? -1 : Number(left > right));
 
 // Headers that only describe the transport or the moment of the request.
-const IGNORED_HEADERS = new Set(['date', 'server', 'connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'vary', 'x-ob_mode']);
+const IGNORED_HEADERS = new Set(['date', 'server', 'connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'vary', 'x-ob_mode', 'x-powered-by']);
 
 // PMA_RENDER_URL points at a warm render-route process (PMA_RENDER_SERVE), which skips Vite's start-up on every diff.
 async function renderStdout(argv: string[]) {
