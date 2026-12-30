@@ -27,6 +27,7 @@ import {
 	phpValues,
 } from '../../../../lib/pma/table-data/php-params.ts';
 import { escapeCompat } from '../../../../lib/pma/table-structure/column-spec.ts';
+import { paramsFrom } from '../../../../lib/pma-request.ts';
 import { htmlspecialchars } from '../../../../lib/twig/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
 import { getFromRoute } from '../../../../lib/twig/url.ts';
@@ -43,23 +44,14 @@ const MAX_UPLOAD_SIZE = 2_097_152;
 
 /** PHP's parse_str() for the grid edit's jQuery-serialized cell lists. */
 function parseStr(query: string): PhpArray {
-	const params: Record<string, string | string[]> = {};
-	for (const [key, value] of new URLSearchParams(query)) {
-		const name = key.endsWith('[]') ? key.slice(0, -2) : key;
-		if (key.endsWith('[]')) {
-			const list = params[name];
-			params[name] = Array.isArray(list) ? [...list, value] : [value];
-		} else {
-			params[name] = value;
-		}
-	}
-	return nestedParams(params);
+	return nestedParams(paramsFrom(new URLSearchParams(query)));
 }
 
-/** File::checkTblChangeForm() + getContent(): the uploaded file as 0x-hex, or false without a usable upload. */
-async function uploadedValue(context: ControllerContext, key: string, rownumber: string): Promise<string | false> {
-	const file = context.files[`fields_upload[multi_edit][${rownumber}][${key}]`];
-	if (file === undefined || file.name === '' || file.size > MAX_UPLOAD_SIZE) {
+const UPLOAD_TOO_LARGE = 'The uploaded file exceeds the limit of 2 MiB, so nothing was saved.';
+
+/** File::checkTblChangeForm() + getContent(): the uploaded file as 0x-hex, or false when none was chosen. */
+async function uploadedValue(file: File | undefined): Promise<string | false> {
+	if (file === undefined || file.name === '') {
 		return false;
 	}
 	const bytes = new Uint8Array(await file.arrayBuffer());
@@ -311,7 +303,12 @@ async function replace(context: ControllerContext): Promise<Response> {
 			const columnName = typeof rawName === 'string' ? rawName : '';
 			const posted = columns[key];
 			let currentValue = typeof posted === 'string' ? posted : '';
-			const uploaded = await uploadedValue(context, key, row);
+			const file = context.files[`fields_upload[multi_edit][${row}][${key}]`];
+			if (file !== undefined && file.size > MAX_UPLOAD_SIZE) {
+				response.globals.message = Message.error(UPLOAD_TOO_LARGE);
+				return forwardToInclude(context, '/table/change', post);
+			}
+			const uploaded = await uploadedValue(file);
 			if (uploaded !== false) {
 				currentValue = uploaded;
 			}

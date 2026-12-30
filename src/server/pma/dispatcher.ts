@@ -1,5 +1,7 @@
 import type { APIContext } from 'astro';
+import type { RequestConnection } from '~/lib/connection';
 
+import { authCookieName } from '~/lib/auth';
 import { currentDatabaseAndTable, withLinkState } from '~/lib/pma/dbi-sql';
 import { Message } from '~/lib/pma/message';
 import {
@@ -11,7 +13,7 @@ import {
 import { matchRoute } from '~/lib/pma-router';
 import { htmlspecialchars } from '~/lib/twig/php';
 import { getCommon } from '~/lib/twig/url';
-import { attemptLogin, initialLoginForm } from '~/server/login-flow';
+import { attemptLogin, failedConnectionForm, initialLoginForm } from '~/server/login-flow';
 import { type PmaContext, createPmaContext } from '~/server/pma/core/context';
 import { checkProfiling } from '~/server/pma/core/profiling';
 import { renderLoginPage } from '~/server/pma/login-page';
@@ -23,6 +25,7 @@ import {
 	saveSession,
 	withCookieLines,
 } from '~/server/session-runtime';
+import { withParserState } from '~/sql-parser';
 
 /** Common::run()'s request globals plus the Astro request; see core/context.ts for each field. */
 export interface ControllerContext extends PmaContext {
@@ -60,10 +63,12 @@ for (const module of Object.values(controllerModules)) {
 	Object.assign(controllers, module.controllers ?? {});
 }
 
+// phpMyAdmin's ajax.js reloads into the login page when it sees redirect_flag.
+const ajaxLoginRedirect = (): Response => json({ redirect_flag: '1', success: false, error: '' });
+
 const signedOut = async (astro: APIContext, request: PmaRequest, rawPost: Record<string, unknown>): Promise<Response> => {
 	if (request.isAjax) {
-		// phpMyAdmin's ajax.js reloads into the login page when it sees redirect_flag.
-		return json({ redirect_flag: '1', success: false, error: '' });
+		return ajaxLoginRedirect();
 	}
 	const cookies = requestCookies(name => astro.cookies.get(name)?.value, astro.url, astro.locals);
 	// $_REQUEST as the login sees it: the login form posts no session token, so its fields are read before the token check strips them.
@@ -93,34 +98,15 @@ const signedOut = async (astro: APIContext, request: PmaRequest, rawPost: Record
 	return renderLoginPage(astro, await initialLoginForm(cookies, requested.server, astro.locals.sessionExpired), request);
 };
 
-// Runs the request; dispatch() then stores $_SESSION and adds the cookies, as PHP does when the script ends.
-const dispatchRequest = async (astro: APIContext): Promise<Response> => {
-	const method = astro.request.method;
-	const query = paramsFrom(astro.url.searchParams.entries());
-	let rawPost: RequestParams = {};
-	const files: Record<string, File> = {};
-	const formData = await requestForm(astro.request, astro.locals);
-	if (formData) {
-		rawPost = paramsFrom(formData.entries());
-		for (const [name, value] of formData.entries()) {
-			if (typeof value !== 'string') {
-				files[name] = value;
-			}
-		}
-	}
-	const { auth, connection } = astro.locals;
-	// rawPost is already parsed; parsing it again would drop the name[] lists.
-	const request = buildPmaRequest(method, query, rawPost, auth?.token);
-	if (!auth || !connection) {
-		return signedOut(astro, request, rawPost);
-	}
-
+/** Runs the controller of a signed-in request's route. */
+const runRoute = async (astro: APIContext, request: PmaRequest, auth: NonNullable<App.Locals['auth']>, files: Record<string, File>, connect: RequestConnection['get']): Promise<Response> => {
+	const { method } = request;
 	const match = matchRoute(upstreamRoutes, method, request.route);
 	const context = createPmaContext({
 		request,
 		url: astro.url,
 		auth,
-		connect: () => connection.get(),
+		connect,
 		hasLangCookie: astro.cookies.has('pma_lang'),
 		cookie: name => astro.cookies.get(name)?.value,
 		session: astro.locals.session,
@@ -148,9 +134,60 @@ const dispatchRequest = async (astro: APIContext): Promise<Response> => {
 	return controllers[match.route.controller](Object.assign(context, { astro, params: match.params, files }));
 };
 
+// Runs the request; dispatch() then stores $_SESSION and adds the cookies, as PHP does when the script ends.
+const dispatchRequest = async (astro: APIContext): Promise<Response> => {
+	const method = astro.request.method;
+	const query = paramsFrom(astro.url.searchParams.entries());
+	let rawPost: RequestParams = {};
+	const files: Record<string, File> = {};
+	const formData = await requestForm(astro.request, astro.locals);
+	if (formData) {
+		rawPost = paramsFrom(formData.entries());
+		for (const [name, value] of formData.entries()) {
+			if (typeof value !== 'string') {
+				files[name] = value;
+			}
+		}
+	}
+	const { auth, connection } = astro.locals;
+	// rawPost is already parsed; parsing it again would drop the name[] lists.
+	const request = buildPmaRequest(method, query, rawPost, auth?.token);
+	if (!auth || !connection) {
+		return signedOut(astro, request, rawPost);
+	}
+
+	let connectionError: unknown;
+	const connect = async () => {
+		try {
+			return await connection.get();
+		} catch (error) {
+			connectionError = error;
+			throw error;
+		}
+	};
+	let response: Response | undefined;
+	try {
+		response = await runRoute(astro, request, auth, files, connect);
+	} catch (error) {
+		if (connectionError === undefined) {
+			throw error;
+		}
+	}
+	if (response && connectionError === undefined) {
+		return response;
+	}
+	// Without this, a stopped server or a password changed elsewhere would fail every page until the login cookie expires.
+	const cookies = requestCookies(name => astro.cookies.get(name)?.value, astro.url, astro.locals);
+	cookies.remove(authCookieName(auth.serverIndex));
+	if (request.isAjax) {
+		return ajaxLoginRedirect();
+	}
+	return renderLoginPage(astro, failedConnectionForm(auth.serverIndex, auth.user, connectionError), request);
+};
+
 /** phpMyAdmin's front controller: index.php?route=... */
 export const dispatch = async (astro: APIContext): Promise<Response> => {
-	const response = await withLinkState(() => dispatchRequest(astro));
+	const response = await withLinkState(() => withParserState(() => dispatchRequest(astro)));
 	const { session, sessionId, cookieLines } = astro.locals;
 	if (session && sessionId !== undefined) {
 		await saveSession(sessionId, session);

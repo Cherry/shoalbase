@@ -52,6 +52,7 @@ import {
 	timespanFormat,
 } from '../../lib/pma/util.ts';
 import {
+	type GeneratorState,
 	getDocumentationLink,
 	getIcon,
 	getImage,
@@ -123,7 +124,8 @@ const unportedFunctions: [string, ArgumentSpec[], boolean][] = [
 export interface PmaEnvironmentOptions {
 	/** Template sources by name; at runtime the values can be empty because ASTs come from the cache. */
 	templates: Record<string, string>;
-	state: TemplateState;
+	/** The state of the render in progress; helpers read it when they are called, so one environment can serve many requests. */
+	state: () => TemplateState;
 	cache?: TwingCache;
 }
 
@@ -150,7 +152,7 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 		autoEscapingStrategy: 'html',
 		cache: safeAnalysisCache,
 	});
-	const generator = toGeneratorState(state);
+	const generator = (): GeneratorState => toGeneratorState(state());
 
 	const addFunction = (name: string, specs: ArgumentSpec[], helper: Helper, safe = false): void => {
 		const callable = async (_context: unknown, ...args: unknown[]): Promise<unknown> => (helper as (...values: unknown[]) => unknown)(...args.map(arg => unwrapArgument(arg)));
@@ -229,31 +231,31 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 		count,
 		context: context === null ? null : phpString(context),
 		variables,
-	}, state.catalog));
-	addFilter('trans', [], (message: unknown) => state.catalog.gettext(phpString(message), null));
+	}, state().catalog));
+	addFilter('trans', [], (message: unknown) => state().catalog.gettext(phpString(message), null));
 
 	// AssetExtension, CoreExtension
-	addFunction('image', [['filename', null], ['fallback', null]], (file: string | null, fallback: string | null) => themeImagePath(state.themeImages, state.themeImgPath, file, fallback));
+	addFunction('image', [['filename', null], ['fallback', null]], (file: string | null, fallback: string | null) => themeImagePath(state().themeImages, state().themeImgPath, file, fallback));
 	addFilter('link', [], (url: unknown) => linkUrl(phpString(url)));
 
 	// MessageExtension: Message::notice()/error() decode BBCode, rawSuccess() does not.
-	addFilter('notice', [], (text: unknown) => renderMessage('notice', sanitizeMessage(generator, text, false, true)), true);
-	addFilter('error', [], (text: unknown) => renderMessage('error', sanitizeMessage(generator, text, false, true)), true);
+	addFilter('notice', [], (text: unknown) => renderMessage('notice', sanitizeMessage(generator(), text, false, true)), true);
+	addFilter('error', [], (text: unknown) => renderMessage('error', sanitizeMessage(generator(), text, false, true)), true);
 	addFilter('raw_success', [], (text: unknown) => renderMessage('success', phpString(text)), true);
 
 	// SanitizeExtension
 	addFilter('escape_js_string', [], escapeJsString, true);
 	addFilter('js_format', [['add_backquotes', true]], jsFormat, true);
-	addFilter('sanitize', [['escape', false], ['safe', false]], (text: unknown, escape: boolean, safe: boolean) => sanitizeMessage(generator, text, escape, safe), true);
+	addFilter('sanitize', [['escape', false], ['safe', false]], (text: unknown, escape: boolean, safe: boolean) => sanitizeMessage(generator(), text, escape, safe), true);
 	addFunction('get_js_value', [['key'], ['value'], ['escape', true]], getJsValue, true);
 
 	// UrlExtension
-	addFunction('get_hidden_inputs', [['db', ''], ['table', ''], ['indent', 0], ['skip', []]], (db: unknown, table: unknown, _indent: unknown, skip: string | string[]) => getHiddenInputs(state.url, db, table, skip), true);
-	addFunction('get_hidden_fields', [['values'], ['pre', ''], ['is_token', false]], (values: Record<string, unknown>, prefix: string, isToken: boolean) => getHiddenFields(state.url, values, prefix, isToken), true);
+	addFunction('get_hidden_inputs', [['db', ''], ['table', ''], ['indent', 0], ['skip', []]], (db: unknown, table: unknown, _indent: unknown, skip: string | string[]) => getHiddenInputs(state().url, db, table, skip), true);
+	addFunction('get_hidden_fields', [['values'], ['pre', ''], ['is_token', false]], (values: Record<string, unknown>, prefix: string, isToken: boolean) => getHiddenFields(state().url, values, prefix, isToken), true);
 	for (const name of ['get_common', 'get_common_raw']) {
-		addFunction(name, [['params', {}], ['divider', '?'], ['encrypt', true]], (params: Record<string, unknown>, divider: string) => getCommon(state.url, params, divider), true);
+		addFunction(name, [['params', {}], ['divider', '?'], ['encrypt', true]], (params: Record<string, unknown>, divider: string) => getCommon(state().url, params, divider), true);
 	}
-	addFunction('url', [['route'], ['params', {}], ['encrypt', true]], (route: string, params: Record<string, unknown>) => getFromRoute(state.url, route, params), true);
+	addFunction('url', [['route'], ['params', {}], ['encrypt', true]], (route: string, params: Record<string, unknown>) => getFromRoute(state().url, route, params), true);
 
 	// UtilExtension
 	addFunction('backquote', [['identifier']], backquote);
@@ -263,30 +265,30 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 		forceText: boolean,
 		menuIcon: boolean,
 		controlParam: string,
-	) => getIcon(generator, icon, alternate, forceText, menuIcon, controlParam), true);
+	) => getIcon(generator(), icon, alternate, forceText, menuIcon, controlParam), true);
 	addFunction('get_image', [['image'], ['alternate', ''], ['attributes', {}]], getImage, true);
-	addFunction('show_docu', [['page'], ['anchor', ''], ['bbcode', false]], (page: string, anchor: string, bbcode: boolean) => showDocumentationLink(generator, getDocumentationLink(generator, page, anchor), 'documentation', bbcode), true);
-	addFunction('get_docu_link', [['page'], ['anchor', ''], ['path_prefix', './']], (page: string, anchor: string, prefix: string) => getDocumentationLink(generator, page, anchor, prefix), true);
+	addFunction('show_docu', [['page'], ['anchor', ''], ['bbcode', false]], (page: string, anchor: string, bbcode: boolean) => showDocumentationLink(generator(), getDocumentationLink(generator(), page, anchor), 'documentation', bbcode), true);
+	addFunction('get_docu_link', [['page'], ['anchor', ''], ['path_prefix', './']], (page: string, anchor: string, prefix: string) => getDocumentationLink(generator(), page, anchor, prefix), true);
 	addFunction('show_mysql_docu', [['link'], ['big_icon', false], ['url', null], ['text', null], ['anchor', '']], (
 		link: string,
 		bigIcon: boolean,
 		url: string | null,
 		text: string | null,
 		anchor: string,
-	) => showMySQLDocumentation(generator, link, bigIcon, url, text, anchor), true);
-	addFunction('get_mysql_docu_url', [['link'], ['anchor', '']], (link: string, anchor: string) => getMySQLDocuUrl(generator, link, anchor), true);
+	) => showMySQLDocumentation(generator(), link, bigIcon, url, text, anchor), true);
+	addFunction('get_mysql_docu_url', [['link'], ['anchor', '']], (link: string, anchor: string) => getMySQLDocuUrl(generator(), link, anchor), true);
 	addFunction('get_docu_url', [['is_mariadb', false]], (isMariaDB: boolean) => {
 		if (isMariaDB) {
 			return linkUrl('https://mariadb.com/kb/en/documentation/');
 		}
-		return getMySQLDocuUrl(generator, '');
+		return getMySQLDocuUrl(generator(), '');
 	}, true);
-	addFunction('show_php_docu', [['target']], (target: string) => showPhpDocumentation(generator, target, state.url.lang), true);
-	addFunction('show_hint', [['message']], (message: unknown) => showHint(generator, message), true);
-	addFunction('show_icons', [['value']], (key: string) => showIcons(generator, key));
-	addFunction('show_text', [['value']], (key: string) => showText(generator, key));
+	addFunction('show_php_docu', [['target']], (target: string) => showPhpDocumentation(generator(), target, state().url.lang), true);
+	addFunction('show_hint', [['message']], (message: unknown) => showHint(generator(), message), true);
+	addFunction('show_icons', [['value']], (key: string) => showIcons(generator(), key));
+	addFunction('show_text', [['value']], (key: string) => showText(generator(), key));
 	const linkState = (): LinkState => {
-		return { url: state.url, linkLengthLimit: Number(state.config.LinkLengthLimit ?? 1000) };
+		return { url: state().url, linkLengthLimit: Number(state().config.LinkLengthLimit ?? 1000) };
 	};
 	addFunction('link_or_button', [['url'], ['url_params'], ['message'], ['tag_params', []], ['target', '']], (
 		url: string,
@@ -295,7 +297,7 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 		tagParams: Record<string, unknown> | string,
 		target: string,
 	) => linkOrButton(linkState(), url, urlParams, message, Array.isArray(tagParams) ? {} : tagParams, target), true);
-	addFunction('sortable_table_header', [['title'], ['sort'], ['initial_sort_order', 'ASC']], (title: string, sort: string, order: string) => sortableTableHeader(linkState(), state.request ?? {}, title, sort, order), true);
+	addFunction('sortable_table_header', [['title'], ['sort'], ['initial_sort_order', 'ASC']], (title: string, sort: string, order: string) => sortableTableHeader(linkState(), state().request ?? {}, title, sort, order), true);
 	addFunction('format_byte_down', [['value'], ['limes', 6], ['comma', 0]], formatByteDown);
 	addFunction('format_number', [['value'], ['digits_left', 3], ['digits_right', 0], ['only_down', false], ['no_trailing_zero', true]], formatNumber);
 	addFunction('localised_date', [['timestamp', -1], ['format', '']], (timestamp: number | string, format: string) => localisedDate(Number(timestamp), format));
@@ -303,7 +305,7 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 	// TransformationsExtension
 	addFunction('get_description', [['file']], getDescription);
 	addFunction('get_name', [['file']], getName);
-	addFunction('link_to_var_documentation', [['name'], ['use_mariadb', false], ['text', null]], (name: string, useMariaDB: boolean, text: string | null) => linkToVarDocumentation(generator, name, useMariaDB, text), true);
+	addFunction('link_to_var_documentation', [['name'], ['use_mariadb', false], ['text', null]], (name: string, useMariaDB: boolean, text: string | null) => linkToVarDocumentation(generator(), name, useMariaDB, text), true);
 	addFunction('get_list_navigator', [['count'], ['pos'], ['params'], ['script'], ['frame'], ['max_count'], ['name', 'pos'], ['classes', []]], (
 		count: number | string,
 		pos: number | string,
@@ -316,11 +318,11 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 	) => env.render('list_navigator.twig', toTwigContext(listNavigatorVariables({ count: Number(count), pos: Number(pos), urlParams, script, frame, maxCount, name, classes }))), true);
 	addFilter('escape_mysql_wildcards', [], escapeMysqlWildcards);
 	// FlashMessagesExtension: the messages the controller's FlashMessages took from the session.
-	addFunction('flash', [], () => toTwigValue(state.flashMessages ?? {}));
+	addFunction('flash', [], () => toTwigValue(state().flashMessages ?? {}));
 	addFilter('convert_bit_default_value', [], convertBitDefaultValue);
 	// UtilExtension's column type helpers.
 	const serverKind = (): ServerKind => {
-		return { type: state.serverType ?? 'MySQL', version: state.mysqlVersion };
+		return { type: state().serverType ?? 'MySQL', version: state().mysqlVersion };
 	};
 	addFunction('get_supported_datatypes', [['html', false], ['selected', '']], (html: boolean, selected: string) => {
 		if (html) {
@@ -328,9 +330,9 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 		}
 		return getSupportedDatatypesList(serverKind());
 	}, true);
-	addFunction('format_sql', [['sql_query'], ['truncate', false]], (sqlQuery: unknown, truncate: boolean) => formatSql(phpString(sqlQuery), truncate, Number(state.config.MaxCharactersInDisplayedSQL ?? 1000)), true);
+	addFunction('format_sql', [['sql_query'], ['truncate', false]], (sqlQuery: unknown, truncate: boolean) => formatSql(phpString(sqlQuery), truncate, Number(state().config.MaxCharactersInDisplayedSQL ?? 1000)), true);
 	addFunction('is_uuid_supported', [], () => isUUIDSupported(serverKind()));
-	addFunction('extract_column_spec', [['column_spec']], (spec: string) => extractColumnSpec(phpString(spec), Number(state.config.LimitChars ?? 50)));
+	addFunction('extract_column_spec', [['column_spec']], (spec: string) => extractColumnSpec(phpString(spec), Number(state().config.LimitChars ?? 50)));
 	addFunction('parse_enum_set_values', [['definition'], ['escape_html', true]], (definition: string, escapeHtml: boolean) => parseEnumSetValues(phpString(definition), escapeHtml));
 	// NDB, whose answer needs the server's NDB version, is not available to customers.
 	addFunction('is_foreign_key_supported', [['engine']], (engine: string) => isForeignKeySupportedEngine(phpString(engine)));
@@ -338,10 +340,10 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 	// RelationExtension and GisExtension helpers that need no database.
 	const dropdownConfig = (): DropdownConfig => {
 		return {
-			NaturalOrder: state.config.NaturalOrder !== false,
-			LimitChars: Number(state.config.LimitChars ?? 50),
-			ForeignKeyMaxLimit: Number(state.config.ForeignKeyMaxLimit ?? 100),
-			ForeignKeyDropdownOrder: state.config.ForeignKeyDropdownOrder,
+			NaturalOrder: state().config.NaturalOrder !== false,
+			LimitChars: Number(state().config.LimitChars ?? 50),
+			ForeignKeyMaxLimit: Number(state().config.ForeignKeyMaxLimit ?? 100),
+			ForeignKeyDropdownOrder: state().config.ForeignKeyDropdownOrder,
 		};
 	};
 	addFunction('foreign_dropdown', [['disp_row'], ['foreign_field'], ['foreign_display'], ['data'], ['max', 100]], (
@@ -351,14 +353,14 @@ export function createPmaEnvironment({ templates, state, cache }: PmaEnvironment
 		data: unknown,
 		max: number | null,
 	) => foreignDropdown(Object.values(dispRow ?? {}), phpString(foreignField), phpString(foreignDisplay), data, dropdownConfig(), max === null ? null : Number(max)), true);
-	addFunction('search_column_in_foreigners', [['foreigners'], ['column']], (foreigners: Foreigners, column: string) => toTwigValue(searchColumnInForeigners(foreigners ?? {}, phpString(column), phpString(state.request?.db))));
+	addFunction('search_column_in_foreigners', [['foreigners'], ['column']], (foreigners: Foreigners, column: string) => toTwigValue(searchColumnInForeigners(foreigners ?? {}, phpString(column), phpString(state().request?.db))));
 	addFunction('get_gis_datatypes', [['upper_case', false]], (upperCase: boolean) => getGisDataTypes(upperCase));
-	addFunction('get_gis_functions', [['geom_type', null], ['binary', true], ['display', false]], (geomType: string | null, binary: boolean, display: boolean) => new Map(getGisFunctions(geomType, binary, display, state.mysqlVersion).map(([key, value]) => [key, new Map(Object.entries(value))])));
+	addFunction('get_gis_functions', [['geom_type', null], ['binary', true], ['display', false]], (geomType: string | null, binary: boolean, display: boolean) => new Map(getGisFunctions(geomType, binary, display, state().mysqlVersion).map(([key, value]) => [key, new Map(Object.entries(value))])));
 
 	for (const [name, specs, safe] of unportedFunctions) {
 		addFunction(name, specs, (...args: never[]) => {
 			// A controller may supply a request-bound implementation of a database-backed helper.
-			const override = state.functionOverrides?.[name];
+			const override = state().functionOverrides?.[name];
 			if (override !== undefined) {
 				return override(...args as unknown[]);
 			}

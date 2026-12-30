@@ -75,12 +75,7 @@ import {
 	SelectStatement,
 } from '../../../sql-parser/index.ts';
 import { renderTemplate, themeImageSet } from '../../twig/render.ts';
-import {
-	getComments,
-	getDisplayField,
-	getForeigners,
-	loadParserContext,
-} from '../controllers/table-data/relation.ts';
+import { getComments, getDisplayField, getForeigners } from '../controllers/table-data/relation.ts';
 import { generatorState, getIcon, getMessage } from '../core/generator.ts';
 import { getIndexesFromTable } from '../core/index.ts';
 import { signSqlQuery } from '../core/sql-signature.ts';
@@ -482,7 +477,6 @@ export class Results {
 	/** Results::getSortOrderHiddenInputs(). */
 	private sortOrderHiddenInputs(multipleUrlParams: Record<string, unknown>, nameToUseInSort: string): string {
 		const sqlQuery = String(multipleUrlParams.sql_query);
-		loadParserContext(this.context);
 		const first = new Parser(sqlQuery).statements[0];
 		let removeQuery: string | null = null;
 		let clausesFound: number | null = null;
@@ -517,7 +511,6 @@ export class Results {
 		const [singleSortOrder, multiSortOrder, orderImg] = singleAndMultiSortUrls(sort.expression, sort.noDirection, sortTable, meta.name, sort.direction, meta, this.config.Order);
 		const statement = analyzed.statement as SelectStatement;
 		const list = analyzed.parser?.list;
-		loadParserContext(this.context);
 		const singleSorted = list === undefined ? '' : Query.replaceClause(statement, list, singleSortOrder);
 		const multiSorted = list === undefined ? '' : Query.replaceClause(statement, list, multiSortOrder);
 		const singleUrlParams = {
@@ -771,7 +764,7 @@ export class Results {
 			}
 			if (this.props.printView === '1') {
 				value += plugin === null ? mimeDefaultFunction(data) : applyTransformation(plugin, data);
-				value += ` <code>[-&gt;${dispval ?? ''}]</code>`;
+				value += ` <code>[-&gt;${htmlspecialchars(dispval ?? '')}]</code>`;
 			} else {
 				const sqlQuery = `SELECT * FROM ${backquote(relation[3])}.${backquote(relation[0])} WHERE ${backquote(relation[1])}${whereComparison}`;
 				const urlParams = { db: relation[3], table: relation[0], pos: '0', sql_signature: this.sign(sqlQuery), sql_query: sqlQuery };
@@ -982,7 +975,6 @@ export class Results {
 		if (analyzed.querytype !== 'SELECT' || [...this.sqlQuery].length < 200 || analyzed.statement === undefined || analyzed.parser === undefined) {
 			return this.sqlQuery;
 		}
-		loadParserContext(this.context);
 		let query = `SELECT ${Query.getClause(analyzed.statement, analyzed.parser.list, 'SELECT')}`;
 		const from = Query.getClause(analyzed.statement, analyzed.parser.list, 'FROM');
 		if (from !== '') {
@@ -1292,7 +1284,6 @@ export class Results {
 		}
 		let sortByKey: Record<string, unknown> = {};
 		if (parts.sort_lnk === '1' && analyzed.statement !== undefined && analyzed.parser !== undefined) {
-			loadParserContext(this.context);
 			const unsorted = Query.replaceClause(analyzed.statement, analyzed.parser.list, 'ORDER BY', '');
 			if (this.isSelect(analyzed)) {
 				sortByKey = await this.sortByKeyDropDown(sort.expression, unsorted);

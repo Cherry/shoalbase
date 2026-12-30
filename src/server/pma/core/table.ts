@@ -1,6 +1,7 @@
 // Port of PhpMyAdmin\Table for reading table details; the copy, move, rename and ALTER helpers stay with the families that need them.
 import { escapeString, getTableIndexesSql } from '../../../lib/pma/dbi-sql.ts';
 import { Message } from '../../../lib/pma/message.ts';
+import { ownEntry } from '../../../lib/pma/session.ts';
 import { sprintf } from '../../../lib/pma/sprintf.ts';
 import { backquote } from '../../../lib/twig/sanitize.ts';
 
@@ -76,10 +77,7 @@ export class Table {
 		const { session, server } = this.context;
 		const byServer = session.tmpval.table_uiprefs ?? {};
 		session.tmpval.table_uiprefs = byServer;
-		byServer[server] ??= {};
-		byServer[server][this.dbName] ??= {};
-		byServer[server][this.dbName][this.name] ??= {};
-		return byServer[server][this.dbName][this.name];
+		return ownEntry(ownEntry(ownEntry(byServer, server), this.dbName), this.name);
 	}
 
 	getName(backquoted = false): string {

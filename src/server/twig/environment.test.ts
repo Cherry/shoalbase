@@ -10,7 +10,7 @@ import { toTwigContext } from '~/lib/twig/values';
 
 // Inline templates are parsed here in Node; the Worker only ever loads precompiled ASTs.
 async function render(source: string, context: Record<string, unknown> = {}, state: TemplateStateInput = {}): Promise<string> {
-	const env = createPmaEnvironment({ templates: { 't.twig': source }, state: createTemplateState(state) });
+	const env = createPmaEnvironment({ templates: { 't.twig': source }, state: () => createTemplateState(state) });
 	return env.render('t.twig', toTwigContext(context));
 }
 

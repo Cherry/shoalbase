@@ -13,6 +13,7 @@ import {
 } from '../../../../lib/pma/export-import/filename.ts';
 import { Message } from '../../../../lib/pma/message.ts';
 import { phpEmpty } from '../../../../lib/pma/server/php.ts';
+import { ownEntry } from '../../../../lib/pma/session.ts';
 import { setUserValue } from '../../../../lib/pma/user-preferences.ts';
 import { getDocumentationLink, showDocumentationLink } from '../../../../lib/twig/html.ts';
 import { htmlspecialchars, urlencode } from '../../../../lib/twig/php.ts';
@@ -30,7 +31,6 @@ import {
 	ExportRun,
 	PhpError,
 	type StructureOptions,
-	loadParserContext,
 } from '../../plugins/export/engine.ts';
 import { createExportPlugin } from '../../plugins/export/index.ts';
 import { setConfigCookie } from '../home-actions.ts';
@@ -193,11 +193,11 @@ export function postedAliases(post: Record<string, unknown>): ExportAliases | nu
 		}
 		found = true;
 		const path = parts[2].matchAll(/\[([^\]]*)\]/g).map(match => match[1]).toArray();
-		const entry = aliases[parts[1]] ??= {};
+		const entry = ownEntry(aliases, parts[1]);
 		if (path.length === 1 && path[0] === 'alias') {
 			entry.alias = value;
 		} else if (path.length >= 3 && path[0] === 'tables') {
-			const table = (entry.tables ??= {})[path[1]] ??= {};
+			const table = ownEntry(entry.tables ??= {}, path[1]);
 			if (path[2] === 'alias') {
 				table.alias = value;
 			} else if (path[2] === 'columns' && path.length === 4) {
@@ -212,12 +212,12 @@ export function postedAliases(post: Record<string, unknown>): ExportAliases | nu
 export function mergeAliases(first: ExportAliases, second: ExportAliases): ExportAliases {
 	const merged: ExportAliases = structuredClone(first);
 	for (const [db, entry] of Object.entries(second)) {
-		const target = merged[db] ??= {};
+		const target = ownEntry(merged, db);
 		if (entry.alias !== undefined) {
 			target.alias = phpEmpty(entry.alias) && target.alias !== undefined ? target.alias : entry.alias;
 		}
 		for (const [table, tableEntry] of Object.entries(entry.tables ?? {})) {
-			const tableTarget = (target.tables ??= {})[table] ??= {};
+			const tableTarget = ownEntry(target.tables ??= {}, table);
 			if (tableEntry.alias !== undefined) {
 				tableTarget.alias = phpEmpty(tableEntry.alias) && tableTarget.alias !== undefined ? tableTarget.alias : tableEntry.alias;
 			}
@@ -232,7 +232,6 @@ export function mergeAliases(first: ExportAliases, second: ExportAliases): Expor
 
 /** Misc::getAliases() of a SELECT, in the shape Export uses. */
 function queryAliases(context: PmaContext, sqlQuery: string): ExportAliases {
-	loadParserContext(context);
 	const statement = new Parser(sqlQuery).statements[0];
 	if (!(statement instanceof SelectStatement)) {
 		return {};

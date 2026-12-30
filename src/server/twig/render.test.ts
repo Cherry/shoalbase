@@ -126,6 +126,15 @@ describe('renderTemplate against live phpMyAdmin 5.2.3 output', () => {
 		expect(live).toContain(rendered);
 	});
 
+	it('keeps the state of renders that run at the same time apart', async () => {
+		const loginForm = (token: string) => renderTemplate('login/form', { login_header: '', error_message: '', has_languages: false, languages: [], available_languages: [], is_session_expired: false, has_autocomplete: false, server_options: '', servers }, { url: { token, hasLangCookie: false } });
+		const tokens = ['1'.repeat(32), '2'.repeat(32), '3'.repeat(32)];
+		const pages = await Promise.all(tokens.map(token => loginForm(token)));
+		for (const [index, page] of pages.entries()) {
+			expect(tokens.filter(token => page.includes(token))).toEqual([tokens[index]]);
+		}
+	});
+
 	it('rejects unknown templates', async () => {
 		await expect(renderTemplate('does/not/exist', {})).rejects.toThrow('Unknown template "does/not/exist.twig"');
 	});

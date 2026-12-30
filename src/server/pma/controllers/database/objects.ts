@@ -35,6 +35,11 @@ function byName<T extends { name: string; }>(rows: T[]): T[] {
 	return rows.toSorted((left, right) => phpCompareStrings(left.name, right.name));
 }
 
+/** The CREATE TRIGGER statement for the same trigger on a table that may have another name. */
+export function createTriggerQuery(trigger: TriggerInfo, table: string): string {
+	return `CREATE TRIGGER ${trigger.full_trigger_name} ${trigger.action_timing} ${trigger.event_manipulation} ON ${backquote(table)}\n FOR EACH ROW ${trigger.definition}`;
+}
+
 /** DatabaseInterface::getTriggers(). */
 export async function getTriggers(context: PmaContext, db: string, table = '', delimiter = '//'): Promise<TriggerInfo[]> {
 	const { dbi } = context;

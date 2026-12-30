@@ -52,8 +52,7 @@ For example:
 
 ```json
 [
-	{ "host": "mysql.example.com" },
-	{ "host": "secure.example.com", "ssl": true, "pin": "Gy789bwh929fkWB/9h3N1oUYTB78tiH3waOuO1sGVQw=" },
+	{ "host": "mysql.example.com", "ssl": true, "pin": "Gy789bwh929fkWB/9h3N1oUYTB78tiH3waOuO1sGVQw=" },
 	{ "host": "mariadb.example.com", "port": 3307, "ssl": true }
 ]
 ```
@@ -67,6 +66,17 @@ Many MySQL and MariaDB servers present self-signed certificates, which the Worke
 - **MySQL** servers need a `pin`. MySQL's auto-generated certificates persist across restarts and upgrades. Get the pin with `node scripts/collect-tls-pins.ts <host>[:port]`. If a server's certificate is regenerated, logins fail with a pin mismatch until the pin is updated.
 - **MariaDB** 11.4 and later regenerate their zero-config certificate on every restart, so they are not pinned. Instead the client checks the proof MariaDB sends after authentication, made from the password hash, the scramble and the certificate fingerprint. A man-in-the-middle certificate is rejected before any query runs. This needs a `mysql_native_password` account with a password.
 - A TLS server with neither is refused.
+
+### Running it in production
+
+The Worker is reachable by anyone who finds its URL, and like phpMyAdmin it does not limit login attempts. Before you point it at a database that matters:
+
+- **Put it behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/)**, or another sign-in of your own, on every hostname it answers on. Version preview URLs are turned off in `wrangler.jsonc`, since each old version would stay reachable on its own hostname with the same secrets.
+- **Use `"ssl": true` for every server.** Without it, queries and results cross the internet in plain text.
+- **Place it near the database.** A page runs 20 to 40 queries one after another, so the distance between the Worker and the database decides how fast it feels. Uncomment `placement` in `wrangler.jsonc` and name the region or host closest to the database.
+- **Use the paid Workers plan.** A page takes 100 to 200 ms of CPU time, more than the free plan allows.
+- **Know what logs hold.** phpMyAdmin puts SQL in some URLs, so request logs (Workers Logs, Logpush, a proxy in front) can contain it.
+- **Use `mysqldump` for big jobs.** Uploads stop at 2 MiB, and exports are built in memory, so expect them to fail somewhere above 10 MB; see the known differences in [docs/PARITY.md](docs/PARITY.md).
 
 ## Development
 

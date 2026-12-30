@@ -1,4 +1,6 @@
 // Port of PhpMyAdmin\SqlParser\Context: the loaded keyword set, SQL mode and character classification helpers.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { CONTEXT_KEYWORDS } from './contexts/index.ts';
 import { LoaderException } from './exceptions.ts';
 import {
@@ -87,17 +89,36 @@ const MODES: Record<string, number> = {
 	TRADITIONAL: 1_622_052,
 };
 
-// The static state mirrors PHP's static properties; Workers handle a request synchronously so it never interleaves.
+const DEFAULT_CONTEXT = String.raw`\PhpMyAdmin\SqlParser\Contexts\ContextMySql50700`;
+
+interface ParserState {
+	loadedContext: string;
+	keywords: Record<string, number>;
+	mode: number;
+}
+
+const newState = (): ParserState => {
+	return { loadedContext: DEFAULT_CONTEXT, keywords: keywordsOf('MySql50700'), mode: 0 };
+};
+
+// PHP keeps these as static properties, but one isolate serves many requests at once and their servers differ in version and SQL mode.
+const requestState = new AsyncLocalStorage<ParserState>();
+const sharedState = newState();
+
+const currentState = (): ParserState => requestState.getStore() ?? sharedState;
+
+/** Runs one request with its own parser context and SQL mode. */
+export function withParserState<T>(run: () => T): T {
+	return requestState.run(newState(), run);
+}
+
 export class Context {
 	static readonly KEYWORD_MAX_LENGTH = 30;
 	static readonly LABEL_MAX_LENGTH = 16;
 	static readonly OPERATOR_MAX_LENGTH = 4;
 
-	static defaultContext = String.raw`\PhpMyAdmin\SqlParser\Contexts\ContextMySql50700`;
-	static loadedContext = String.raw`\PhpMyAdmin\SqlParser\Contexts\ContextMySql50700`;
-	static contextPrefix = CONTEXT_PREFIX;
-
-	static KEYWORDS: Record<string, number> = keywordsOf('MySql50700');
+	static readonly defaultContext = DEFAULT_CONTEXT;
+	static readonly contextPrefix = CONTEXT_PREFIX;
 
 	static readonly OPERATORS: Record<string, number> = Object.assign(Object.create(null) as Record<string, number>, {
 		'%': 1,
@@ -129,8 +150,6 @@ export class Context {
 		',': 16,
 		';': 16,
 	});
-
-	static MODE = 0;
 
 	static readonly SQL_MODE_NONE = 0;
 	static readonly SQL_MODE_ALLOW_INVALID_DATES = 1;
@@ -164,11 +183,23 @@ export class Context {
 	static readonly SQL_MODE_POSTGRESQL = 138258;
 	static readonly SQL_MODE_TRADITIONAL = 1_622_052;
 
+	static get loadedContext(): string {
+		return currentState().loadedContext;
+	}
+
+	static get MODE(): number {
+		return currentState().mode;
+	}
+
+	static set MODE(mode: number) {
+		currentState().mode = mode;
+	}
+
 	/** The keyword flags, or null; with $isReserved only reserved keywords count. */
 	static isKeyword(str: string, isReserved = false): number | null {
-		const upper = strtoupper(str);
-		const flags = this.KEYWORDS[upper];
-		if (flags === undefined || !Object.hasOwn(this.KEYWORDS, upper)) {
+		// The keyword tables have no prototype, so every key found is a keyword.
+		const flags = currentState().keywords[strtoupper(str)];
+		if (flags === undefined) {
 			return null;
 		}
 		if (isReserved && !(flags & Token.FLAG_KEYWORD_RESERVED)) {
@@ -271,8 +302,9 @@ export class Context {
 		if (name === null) {
 			throw new LoaderException(`Specified context ("${className}") does not exist.`, className);
 		}
-		this.loadedContext = className;
-		this.KEYWORDS = keywordsOf(name);
+		const state = currentState();
+		state.loadedContext = className;
+		state.keywords = keywordsOf(name);
 	}
 
 	/** Loads the context, or the closest older one of the same engine; returns the loaded name or null. */

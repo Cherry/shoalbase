@@ -28,6 +28,9 @@ function key(value: TokenValue): string {
 	return phpStr(value);
 }
 
+// The keys are names from the user's SQL, so __proto__ or constructor must not find the objects every request shares.
+const record = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+
 export const Misc = {
 	/** Aliases by database, then table: [db => ['alias' => null, 'tables' => [table => ['alias', 'columns' => [col => alias]]]]]. */
 	getAliases(statement: Statement | null, database: string): Record<string, DatabaseAliases> {
@@ -35,9 +38,9 @@ export const Misc = {
 			return {};
 		}
 
-		const retval: Record<string, DatabaseAliases> = {};
+		const retval = record<DatabaseAliases>();
 
-		const tables: Record<string, Record<string, TokenValue>> = {};
+		const tables = record<Record<string, TokenValue>>();
 
 		const expressions: unknown[] = [...statement.from];
 		for (const join of statement.join ?? []) {
@@ -53,16 +56,16 @@ export const Misc = {
 
 			retval[thisDb] ??= {
 				alias: null,
-				tables: {},
+				tables: record(),
 			};
 
-			const dbTables = (retval[thisDb].tables ??= {});
+			const dbTables = (retval[thisDb].tables ??= record());
 			dbTables[key(expr.table)] ??= {
 				alias: expr.alias !== null && expr.alias !== '' ? expr.alias : null,
-				columns: {},
+				columns: record(),
 			};
 
-			tables[thisDb] ??= {};
+			tables[thisDb] ??= record();
 			tables[thisDb][key(expr.alias)] = expr.table;
 		}
 
@@ -76,9 +79,9 @@ export const Misc = {
 			if (expr.table !== null && expr.table !== '') {
 				const thisTable = key(tables[thisDb]?.[key(expr.table)] ?? expr.table);
 				// Writing creates the missing levels, without their other keys.
-				retval[thisDb] ??= { tables: {} };
-				const dbTables = (retval[thisDb].tables ??= {});
-				dbTables[thisTable] ??= { columns: {} };
+				retval[thisDb] ??= { tables: record() };
+				const dbTables = (retval[thisDb].tables ??= record());
+				dbTables[thisTable] ??= { columns: record() };
 				dbTables[thisTable].columns[key(expr.column)] = expr.alias;
 			} else {
 				// foreach by reference creates a null 'tables' entry when the database is missing.

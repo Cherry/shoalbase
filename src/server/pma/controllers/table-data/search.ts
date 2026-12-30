@@ -27,12 +27,14 @@ import { htmlspecialchars } from '../../../../lib/twig/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
 import { toTwigValue } from '../../../../lib/twig/values.ts';
 import { checkSqlQuerySignature, signSqlQuery } from '../../core/sql-signature.ts';
+import { Table } from '../../core/table.ts';
 import { Sql, SqlExit } from '../../display/sql.ts';
 import { withMysqlDie } from '../server/mysql-die.ts';
 import { checkDbTableExists, render } from '../table-structure/common.ts';
 
 import type { Foreigners } from '../../../../lib/pma/table-data/relation.ts';
 import type { PmaContext } from '../../core/context.ts';
+import type { DbiRow } from '../../core/dbi.ts';
 import type { Controller, ControllerContext } from '../../dispatcher.ts';
 
 /** The column details both search controllers load in their constructor. */
@@ -141,9 +143,9 @@ async function getDataRowAction(context: PmaContext, post: PhpArray): Promise<Re
 	const meta = result.getFieldsMeta();
 	let rowInfo: Record<string, string | null> | undefined;
 	for (let row = result.fetchAssoc(); row !== null; row = result.fetchAssoc()) {
-		for (const [index, column] of Object.keys(row).entries()) {
-			if (meta[index]?.isMappedTypeBit === true) {
-				row[column] = printableBitValue(row[column] ?? '0', meta[index].length);
+		for (const field of meta) {
+			if (field.isMappedTypeBit) {
+				row[field.name] = printableBitValue(row[field.name] ?? '0', field.length);
 			}
 		}
 		rowInfo = row;
@@ -325,8 +327,10 @@ async function zoomSearch(context: ControllerContext): Promise<Response> {
 	const fieldsMeta = result.getFieldsMeta();
 	const data: Record<string, string | null>[] = [];
 	const labelKey = dataLabel === false ? '' : dataLabel;
-	for (let row = result.fetchAssoc(); row !== null; row = result.fetchAssoc()) {
-		const [whereClause] = getUniqueCondition(fieldsMeta.slice(0, info.columnNames.length), Object.values(row), { forceUnique: true, isView: () => false, escapeString });
+	const isView = await Table.get(context, context.table, context.db).isView();
+	for (let values = result.fetchRow(); values !== null; values = result.fetchRow()) {
+		const [whereClause] = getUniqueCondition(fieldsMeta.slice(0, info.columnNames.length), values, { forceUnique: true, isView: () => isView, escapeString });
+		const row: DbiRow = Object.fromEntries(fieldsMeta.map((field, index) => [field.name, values[index]]));
 		const entry: Record<string, string | null> = {
 			[first ?? '']: row[first ?? ''] ?? null,
 			[second ?? '']: row[second ?? ''] ?? null,

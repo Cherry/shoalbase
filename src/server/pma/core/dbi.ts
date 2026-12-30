@@ -24,6 +24,7 @@ import { FieldMetadata, MysqlType } from '../../../lib/pma/field-metadata.ts';
 import { phpCompareStrings, strnatcasecmp } from '../../../lib/pma/php-compare.ts';
 import { type UserPrivileges, analyseShowGrants, unrestrictedPrivileges } from '../../../lib/pma/user-privileges.ts';
 import { backquote } from '../../../lib/twig/sanitize.ts';
+import { Context } from '../../../sql-parser/index.ts';
 
 import type { PmaConfig } from '../../../lib/pma/config.ts';
 import type { Connection, FieldPacket, ResultSetHeader } from 'mysql2/promise';
@@ -131,6 +132,12 @@ export class DbiResult {
 		return this.rows.map(row => this.assoc(row));
 	}
 
+	/** Every row from the start by column index, like fetch_all(MYSQLI_NUM). */
+	fetchAllRows(): DbiValue[][] {
+		this.position = this.rows.length;
+		return this.rows;
+	}
+
 	fetchAllColumn(): DbiValue[] {
 		this.position = this.rows.length;
 		return this.rows.map(row => row[0]);
@@ -234,7 +241,7 @@ export class DatabaseInterface {
 		return this.connection;
 	}
 
-	/** DatabaseInterface::postConnect(): version detection, connection charset and message locale. */
+	/** DatabaseInterface::postConnect(): version detection, connection charset, message locale and SQL parser context. */
 	private async postConnect(): Promise<void> {
 		const version = parseServerVersion(await this.fetchSingleRow('SELECT @@version, @@version_comment'));
 		this.versionString = version.versionString;
@@ -256,6 +263,7 @@ export class DatabaseInterface {
 		if (timeZone !== '') {
 			await this.tryQuery(`SET ${backquote('time_zone')} = '${escapeString(timeZone)}'`);
 		}
+		Context.loadClosest(`${this.mariaDb ? 'MariaDb' : 'MySql'}${this.versionInt}`);
 		// Config::loadUserPreferences() ends with setConnectionCollation() right after the link is up.
 		const preferred = this.options.config.DefaultConnectionCollation;
 		if (preferred !== '' && preferred !== this.collationConnection) {

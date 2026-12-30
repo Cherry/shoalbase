@@ -53,6 +53,16 @@ describe('nestedParams', () => {
 	});
 });
 
+describe('names JavaScript objects inherit', () => {
+	it('are ordinary array keys', () => {
+		const params = nestedParams({ 'constructor[prototype][planted]': '1', 'toString[a]': '2' });
+		expect(phpGet(params, 'constructor', 'prototype', 'planted')).toBe('1');
+		expect(phpGet(params, 'toString', 'a')).toBe('2');
+		expect(phpGet(params, 'valueOf')).toBeUndefined();
+		expect(({} as Record<string, unknown>).planted).toBeUndefined();
+	});
+});
+
 describe('accessors', () => {
 	it('reads values like PHP array access', () => {
 		const params = nestedParams({ 'a[b]': 'c' });

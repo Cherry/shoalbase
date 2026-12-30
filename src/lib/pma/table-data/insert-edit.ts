@@ -444,9 +444,10 @@ export function getSpecialCharsForInsertingMode(column: AnalyzedColumn): Special
 	const trueType = column.True_Type;
 	let specialChars: string;
 	if (trueType === 'bit') {
-		specialChars = convertBitDefaultValue(defaultValue);
+		specialChars = htmlspecialchars(convertBitDefaultValue(defaultValue));
 	} else if (trueType.startsWith('timestamp') || trueType === 'datetime' || trueType === 'time') {
-		specialChars = addMicroseconds(defaultValue);
+		// The default may be an expression with any text in it.
+		specialChars = htmlspecialchars(addMicroseconds(defaultValue));
 	} else if (trueType === 'binary' || trueType === 'varbinary') {
 		specialChars = bin2hex(defaultValue);
 	} else if (trueType.endsWith('text')) {

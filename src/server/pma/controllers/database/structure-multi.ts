@@ -4,8 +4,10 @@ import { renderStructure } from './structure.ts';
 import { isSystemSchema } from '../../../../lib/pma/dbi-sql.ts';
 import { FlashMessages } from '../../../../lib/pma/flash-messages.ts';
 import { Message } from '../../../../lib/pma/message.ts';
+import { phpEmpty } from '../../../../lib/pma/server/php.ts';
 import { htmlspecialchars } from '../../../../lib/twig/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
+import { copyTablePrivileges } from '../../core/adjust-privileges.ts';
 import { handleDisableCheckCleanup, handleDisableCheckInit, isCheckEnabled } from '../../core/foreign-key.ts';
 import { Table } from '../../core/table.ts';
 import { withMysqlDie } from '../server/mysql-die.ts';
@@ -337,7 +339,9 @@ export async function copyTableController(context: PmaContext): Promise<Response
 	return withMysqlDie(context, async () => {
 		for (const table of postedList(request.post.selected)) {
 			await moveCopy(context, { sourceDb: db, sourceTable: table, targetDb, targetTable: table, what: String(request.post.what ?? ''), move: false, addDropIfExists: dropIfExists(context) });
-			// Operations::adjustPrivilegesCopyTable() needs the RELOAD privilege, which customers do not have.
+			if (!phpEmpty(request.post.adjust_privileges)) {
+				await copyTablePrivileges(context, { db, table }, { db: targetDb, table });
+			}
 		}
 		return showStructure(context, Message.success());
 	});

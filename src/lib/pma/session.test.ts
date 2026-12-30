@@ -7,6 +7,7 @@ import {
 	type SessionTmpval,
 	type TableRef,
 	addToTableList,
+	ownEntry,
 	rememberQuerySettings,
 	removeFromTableList,
 	sessionBytes,
@@ -78,6 +79,16 @@ describe('recent and favorite table lists', () => {
 		const list: TableRef[] = [{ db: 'd', table: 'a' }, { db: 'e', table: 'a' }];
 		removeFromTableList(list, 'd', 'a');
 		expect(list).toEqual([{ db: 'e', table: 'a' }]);
+	});
+});
+
+describe('ownEntry', () => {
+	it.each(['__proto__', 'constructor', 'players'])('stores a database or table called %s in the record itself', (name) => {
+		const record: Record<string, Record<string, string>> = {};
+		ownEntry(record, name).sorted_col = 'id';
+		expect(Object.entries(record)).toEqual([[name, { sorted_col: 'id' }]]);
+		expect(ownEntry(record, name).sorted_col).toBe('id');
+		expect(({} as Record<string, unknown>).sorted_col).toBeUndefined();
 	});
 });
 

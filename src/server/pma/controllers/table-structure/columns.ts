@@ -101,9 +101,8 @@ export async function reservedWordCheckController(context: PmaContext): Promise<
 		response.setRequestStatus(false);
 		return response.response();
 	}
+	// Connecting loads the server's own keywords.
 	await dbi.connect();
-	// The keyword tables are global state, so they are loaded right before use.
-	Context.loadClosest(`${dbi.isMariaDB() ? 'MariaDb' : 'MySql'}${dbi.getVersion()}`);
 	const reserved: string[] = [];
 	const names = phpArray(nestedParams(context.request.post).field_name) ?? {};
 	const columns = phpValues(names).map(value => (typeof value === 'string' ? value : ''));

@@ -7,11 +7,12 @@ import { charsetQueryPart } from '../../../../lib/pma/server/databases.ts';
 import { phpEmpty } from '../../../../lib/pma/server/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
 import { getCommon, getFromRoute } from '../../../../lib/twig/url.ts';
+import { copyDatabasePrivileges, moveDatabasePrivileges } from '../../core/adjust-privileges.ts';
 import { getCharsets, getCollations } from '../../core/charsets.ts';
 import { getMessage } from '../../core/generator.ts';
 import { Table } from '../../core/table.ts';
 import { withMysqlDie } from '../server/mysql-die.ts';
-import { moveCopy } from '../table-structure/move-copy.ts';
+import { type MoveCopyResult, moveCopy } from '../table-structure/move-copy.ts';
 
 import type { PmaContext } from '../../core/context.ts';
 
@@ -35,6 +36,11 @@ async function standInDefinition(context: PmaContext, db: string, view: string):
 	const columns = await context.dbi.getColumnsFull(db, view);
 	const lines = [...columns].map(([name, definition]) => `${backquote(name)} ${definition.Type}\n`);
 	return `CREATE TABLE ${backquote(view)} (\n${lines.join(',')});\n`;
+}
+
+// Upstream goes on and drops the source database, with whatever had not been copied yet.
+function copyFailed(result: MoveCopyResult): Message {
+	return result.message instanceof Message ? result.message : Message.error();
 }
 
 /** The rename and copy part of OperationsController::__invoke(); returns the message upstream sets. */
@@ -77,7 +83,8 @@ async function renameOrCopy(context: PmaContext, move: boolean, newName: string)
 		globals.sqlQuery += `\n${standIn}`;
 	}
 
-	// Operations::copyTables(); a failed copy only stops the loop, as upstream's error flag never reaches the controller.
+	// Operations::copyTables().
+	const constraints: string[] = [];
 	for (const table of tableNames) {
 		const object = Table.get(context, table, db);
 		if (await object.isView()) {
@@ -94,11 +101,15 @@ async function renameOrCopy(context: PmaContext, move: boolean, newName: string)
 		if (what === 'nocopy') {
 			continue;
 		}
-		const triggers = await getTriggers(context, db, table, '');
 		const copied = await moveCopy(context, { sourceDb: db, sourceTable: table, targetDb: newName, targetTable: table, what, move, addDropIfExists: dropIfExists });
 		if (!copied.ok) {
-			break;
+			return copyFailed(copied);
 		}
+		if (post.add_constraints !== undefined && copied.constraints !== undefined && copied.constraints !== '') {
+			constraints.push(copied.constraints);
+		}
+		// A move takes its triggers along.
+		const triggers = move ? [] : await getTriggers(context, db, table, '');
 		if (triggers.length === 0) {
 			continue;
 		}
@@ -112,21 +123,42 @@ async function renameOrCopy(context: PmaContext, move: boolean, newName: string)
 	for (const view of views) {
 		const copied = await moveCopy(context, { sourceDb: db, sourceTable: view, targetDb: newName, targetTable: view, what: 'structure', move, addDropIfExists: true });
 		if (!copied.ok) {
-			break;
+			return copyFailed(copied);
 		}
+	}
+	// Operations::createAllAccumulatedConstraints(): every referenced table exists by now.
+	await dbi.selectDb(newName);
+	for (const constraint of constraints) {
+		await dbi.query(constraint);
+		globals.sqlQuery += `\n${constraint}`;
 	}
 	if (dbi.getVersion() >= 50100) {
 		const events = await dbi.fetchResult<string>(`SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA= '${dbi.escapeString(db)}';`);
 		await copyDefinitions(context, db, newName, 'EVENT', events.map(String));
 	}
 	await dbi.selectDb(db);
+	const adjustPrivileges = !phpEmpty(post.adjust_privileges);
 	let message: Message;
 	if (move) {
+		const leftBehind = await dbi.getTables(db);
+		if (leftBehind.length > 0) {
+			const message = Message.error('Some tables could not be moved, so the database was not dropped: %s');
+			message.addParam(leftBehind.join(', '));
+			return message;
+		}
+		if (adjustPrivileges) {
+			await moveDatabasePrivileges(context, db, newName);
+			await dbi.selectDb(db);
+		}
 		const dropQuery = `DROP DATABASE ${backquote(db)};`;
 		globals.sqlQuery += `\n${dropQuery}`;
 		await dbi.query(dropQuery);
 		message = Message.success('Database %1$s has been renamed to %2$s.');
 	} else {
+		if (adjustPrivileges) {
+			await copyDatabasePrivileges(context, db, newName);
+			await dbi.selectDb(db);
+		}
 		message = Message.success('Database %1$s has been copied to %2$s.');
 	}
 	message.addParam(db);

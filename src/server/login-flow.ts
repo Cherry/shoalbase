@@ -44,6 +44,17 @@ export const initialLoginForm = async (cookies: PhpCookies, requestedServer: unk
 	};
 };
 
+/** The login form after a signed-in user's connection was refused: it says why, as showFailure('mysql-denied') does. */
+export const failedConnectionForm = (selectedServer: number, defaultUser: string, error: unknown): LoginFormState => {
+	return {
+		servers: configuredServers(),
+		selectedServer,
+		defaultUser,
+		alertMessage: CANNOT_LOG_IN_MESSAGE,
+		driverError: connectionErrorMessage(error),
+	};
+};
+
 /** Verifies credentials by connecting, then starts a new session and sets the login cookies. */
 export const attemptLogin = async (cookies: PhpCookies, form: { username: string; password: string; server: unknown; access: SessionAccess; }): Promise<LoginAttempt> => {
 	const servers = configuredServers();

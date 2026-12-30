@@ -1,6 +1,5 @@
 // Port of Controllers\Table\GisVisualizationController (/table/gis-visualization): the SVG and OpenLayers views and the SVG download.
 import { getStartAndNumberOfRowsFieldsetData } from './chart.ts';
-import { loadParserContext } from './relation.ts';
 import { noCacheHeaders } from '../../../../lib/pma/ajax-response.ts';
 import { phpContentType } from '../../../../lib/pma/export-import/filename.ts';
 import { Message } from '../../../../lib/pma/message.ts';
@@ -43,7 +42,6 @@ function phpInt(value: unknown): number {
 /** GisVisualizationController::getCandidateColumns(): non-spatial and spatial result columns. */
 async function getCandidateColumns(context: PmaContext, sqlQuery: string): Promise<[string[], string[]]> {
 	await context.dbi.connect();
-	loadParserContext(context);
 	const statement = new Parser(sqlQuery).statements[0];
 	const labels: string[] = [];
 	const spatial: string[] = [];

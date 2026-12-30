@@ -57,6 +57,12 @@ describe('config paths', () => {
 		expect(target).toEqual({ Export: { format: 'sql' }, flat: { inner: 2 }, Import: { charset: 'latin1' } });
 	});
 
+	it('keeps a path from a request away from the prototype every request shares', () => {
+		arrayWrite('__proto__/planted', {}, 1);
+		arrayWrite('constructor/planted', {}, 1);
+		expect('planted' in {} || 'planted' in Object).toBe(false);
+	});
+
 	it('merges nested overlays and replaces scalars and lists', () => {
 		const target: Record<string, unknown> = { Export: { format: 'sql', charset: '' }, ForeignKeyDropdownOrder: ['a', 'b'] };
 		replaceRecursive(target, { Export: { format: 'csv' }, ForeignKeyDropdownOrder: ['c'] });

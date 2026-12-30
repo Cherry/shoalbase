@@ -14,7 +14,9 @@ import {
 	OptionsArray,
 	Parser,
 } from '../../../../sql-parser/index.ts';
+import { copyTablePrivileges, moveTablePrivileges } from '../../core/adjust-privileges.ts';
 import { Table } from '../../core/table.ts';
+import { type TriggerInfo, createTriggerQuery, getTriggers } from '../database/objects.ts';
 
 import type { PmaContext } from '../../core/context.ts';
 
@@ -24,18 +26,13 @@ const isEmpty = (value: unknown): boolean => [undefined, null, '', '0', false].i
 export interface RenameResult {
 	ok: boolean;
 	table: Table;
-	/** Table::getLastMessage() on success, Table::getLastError() on failure. */
+	/** Table::getLastMessage() on success, Table::getLastError() on failure, as HTML. Upstream shows the names in it unescaped. */
 	message: string;
 	/** $GLOBALS['sql_query'] when the RENAME ran. */
 	sqlQuery: string;
 }
 
-function loadParserContext(context: PmaContext): void {
-	const { dbi } = context;
-	Context.loadClosest(`${dbi.isMariaDB() ? 'MariaDb' : 'MySql'}${dbi.getVersion()}`);
-}
-
-/** Table::rename(); triggers only move with the table across databases, which customers cannot reach. */
+/** Table::rename(), except that moveCopy() takes care of the triggers of a table that changes database. */
 export async function renameTable(context: PmaContext, table: Table, requestedName: string, newDb: string | null = null): Promise<RenameResult> {
 	const { dbi } = context;
 	let newName = requestedName;
@@ -46,7 +43,7 @@ export async function renameTable(context: PmaContext, table: Table, requestedNa
 	if (newDb !== null && newDb !== table.getDbName()) {
 		const databases = await dbi.getDatabaseList();
 		if (!databases.includes(newDb)) {
-			return { ok: false, table, message: `Invalid database: ${newDb}`, sqlQuery: '' };
+			return { ok: false, table, message: `Invalid database: ${htmlspecialchars(newDb)}`, sqlQuery: '' };
 		}
 		targetDb = newDb;
 	}
@@ -55,14 +52,14 @@ export async function renameTable(context: PmaContext, table: Table, requestedNa
 		return { ok: true, table, message: '', sqlQuery: '' };
 	}
 	if (!Table.isValidName(newName, true)) {
-		return { ok: false, table, message: `Invalid table name: ${target.getFullName()}`, sqlQuery: '' };
+		return { ok: false, table, message: `Invalid table name: ${htmlspecialchars(target.getFullName())}`, sqlQuery: '' };
 	}
 	const sqlQuery = `\n            RENAME TABLE ${table.getFullName(true)}\n                  TO ${target.getFullName(true)};`;
 	context.response.globals.sqlQuery = sqlQuery;
 	if (await dbi.tryQuery(sqlQuery) === false) {
 		return { ok: false, table, message: dbi.getError(), sqlQuery };
 	}
-	return { ok: true, table: target, message: sprintf('Table %1$s has been renamed to %2$s.', table.getName(), newName), sqlQuery };
+	return { ok: true, table: target, message: sprintf('Table %1$s has been renamed to %2$s.', htmlspecialchars(table.getName()), htmlspecialchars(newName)), sqlQuery };
 }
 
 interface TableDefinition {
@@ -90,7 +87,6 @@ async function getTableDef(context: PmaContext, db: string, table: string, isVie
 		return definition;
 	}
 	let createQuery = String(row[1]);
-	loadParserContext(context);
 	if (isView) {
 		createQuery = createQuery.replaceAll(`${backquote(db)}.`, '');
 		createQuery = new Parser(createQuery).statements[0].build();
@@ -178,13 +174,41 @@ export interface MoveCopyOptions {
 	addDropIfExists: boolean;
 }
 
-/** Table::moveCopy() in 'one_table' mode; returns false with an error message when a database is missing. */
-export async function moveCopy(context: PmaContext, options: MoveCopyOptions): Promise<{ ok: boolean; message?: Message | string; }> {
+export interface MoveCopyResult {
+	ok: boolean;
+	message?: Message | string;
+	/** $GLOBALS['sql_constraints_query'] after a copy, which leaves the foreign keys to its caller. */
+	constraints?: string;
+}
+
+async function createTriggers(context: PmaContext, db: string, table: string, triggers: TriggerInfo[]): Promise<void> {
+	await context.dbi.selectDb(db);
+	for (const trigger of triggers) {
+		const create = createTriggerQuery(trigger, table);
+		await context.dbi.query(create);
+		context.response.globals.sqlQuery += `\n${create};`;
+	}
+}
+
+// MySQL refuses to rename a table with triggers into another database, so they are dropped first and put back if the rename fails.
+async function renameWithoutTriggers(context: PmaContext, options: MoveCopyOptions, triggers: TriggerInfo[]): Promise<RenameResult> {
+	const { sourceDb, sourceTable, targetDb, targetTable } = options;
+	for (const trigger of triggers) {
+		await context.dbi.query(`DROP TRIGGER IF EXISTS ${backquote(sourceDb)}.${backquote(trigger.name)};`);
+	}
+	const renamed = await renameTable(context, Table.get(context, sourceTable, sourceDb), targetTable, targetDb);
+	if (!renamed.ok) {
+		await createTriggers(context, sourceDb, sourceTable, triggers);
+	}
+	return renamed;
+}
+
+async function moveCopyTable(context: PmaContext, options: MoveCopyOptions, triggers: TriggerInfo[]): Promise<MoveCopyResult> {
 	const { dbi, response } = context;
 	const { sourceDb, sourceTable, targetTable, what, move } = options;
 	const globals = response.globals;
 	if (move && what === 'data') {
-		const renamed = await renameTable(context, Table.get(context, sourceTable, sourceDb), targetTable, options.targetDb);
+		const renamed = await renameWithoutTriggers(context, options, triggers);
 		if (renamed.ok) {
 			return { ok: true, message: renamed.message };
 		}
@@ -204,14 +228,15 @@ export async function moveCopy(context: PmaContext, options: MoveCopyOptions): P
 	const targetDb = options.targetDb === '' ? sourceDb : options.targetDb;
 	await dbi.selectDb(targetDb);
 	const target = `${backquote(targetDb)}.${backquote(targetTable)}`;
+	let constraints = '';
 	if (what === 'dataonly') {
 		globals.sqlQuery = '';
 	} else {
 		const isView = await Table.get(context, sourceTable, sourceDb).isView();
 		const definition = await getTableDef(context, sourceDb, sourceTable, isView, context.request.post.sql_auto_increment !== undefined);
+		constraints = definition.constraints;
 		const destination = new Expression(targetDb, targetTable, '');
 		const mode = await dbi.fetchValue('SELECT @@sql_mode');
-		loadParserContext(context);
 		Context.setMode(typeof mode === 'string' ? mode : '');
 		if (options.addDropIfExists) {
 			const drop = new DropStatement();
@@ -270,7 +295,18 @@ export async function moveCopy(context: PmaContext, options: MoveCopyOptions): P
 		await dbi.query(drop);
 		globals.sqlQuery += `\n\n${drop};`;
 	}
-	return { ok: true };
+	return { ok: true, constraints };
+}
+
+/** Table::moveCopy(); returns false with an error message when a database is missing. Triggers follow a moved table, which upstream only does for a whole database. */
+export async function moveCopy(context: PmaContext, options: MoveCopyOptions): Promise<MoveCopyResult> {
+	const { sourceDb, sourceTable, targetDb, targetTable, move } = options;
+	const triggers = move && sourceDb !== targetDb ? await getTriggers(context, sourceDb, sourceTable, '') : [];
+	const result = await moveCopyTable(context, options, triggers);
+	if (result.ok) {
+		await createTriggers(context, targetDb, targetTable, triggers);
+	}
+	return result;
 }
 
 /** Operations::moveOrCopyTable(). */
@@ -291,7 +327,7 @@ export async function moveOrCopyTable(context: PmaContext): Promise<Message> {
 	if (db === targetDb && table === newName) {
 		return Message.error(isMove ? 'Can\'t move table to same one!' : 'Can\'t copy table to same one!');
 	}
-	await moveCopy(context, {
+	const copied = await moveCopy(context, {
 		sourceDb: db,
 		sourceTable: table,
 		targetDb,
@@ -300,8 +336,17 @@ export async function moveOrCopyTable(context: PmaContext): Promise<Message> {
 		move: isMove,
 		addDropIfExists: post.drop_if_exists === 'true',
 	});
-	// The privilege tables are only rewritten for accounts that may, but the message follows the checkbox.
-	const adjusted = !isEmpty(post.adjust_privileges) ? ' Privileges have been adjusted.' : '';
+	// Upstream reports success here even when nothing was moved.
+	if (!copied.ok) {
+		return copied.message instanceof Message ? copied.message : Message.error();
+	}
+	let adjusted = '';
+	if (!isEmpty(post.adjust_privileges)) {
+		const adjust = isMove ? moveTablePrivileges : copyTablePrivileges;
+		if (await adjust(context, { db, table }, { db: targetDb, table: newName })) {
+			adjusted = ' Privileges have been adjusted.';
+		}
+	}
 	const message = Message.success(`${isMove ? 'Table %s has been moved to %s.' : 'Table %s has been copied to %s.'}${adjusted}`);
 	message.addParam(`${backquote(db)}.${backquote(table)}`);
 	let finalName = newName;

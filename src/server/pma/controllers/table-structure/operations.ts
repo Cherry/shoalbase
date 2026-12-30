@@ -17,9 +17,11 @@ import {
 	possibleRowFormats,
 	reorderingTableQuery,
 	tableAltersArray,
+	urldecode,
 	userTableComment,
 } from '../../../../lib/pma/table-structure/operations.ts';
 import { getFromRoute } from '../../../../lib/twig/url.ts';
+import { moveTablePrivileges } from '../../core/adjust-privileges.ts';
 import { getCharsets, getCollations } from '../../core/charsets.ts';
 import { getMessage } from '../../core/generator.ts';
 import { getIndexesFromTable } from '../../core/index.ts';
@@ -114,6 +116,9 @@ async function submitOptions(context: PmaContext, table: Table, state: TableStat
 		const newName = lowerCaseNames ? text(post.new_name).toLowerCase() : text(post.new_name);
 		const renamed = await renameTable(context, current, newName);
 		if (renamed.ok) {
+			if (!isEmpty(post.adjust_privileges)) {
+				await moveTablePrivileges(context, { db: context.db, table: current.getName() }, { db: context.db, table: renamed.table.getName() });
+			}
 			current = renamed.table;
 			await dbi.selectDb(context.db);
 			message += renamed.message;
@@ -227,7 +232,7 @@ export async function operationsController(context: PmaContext): Promise<Respons
 		}
 	}
 	if (post.submitorderby !== undefined && !isEmpty(post.order_field)) {
-		sqlQuery = reorderingTableQuery(context.table, decodeURIComponent(text(post.order_field).replaceAll('+', ' ')), typeof post.order_order === 'string' ? post.order_order : null);
+		sqlQuery = reorderingTableQuery(context.table, urldecode(text(post.order_field)), typeof post.order_order === 'string' ? post.order_order : null);
 		response.globals.sqlQuery = sqlQuery;
 		await dbi.query(sqlQuery);
 		result = true;

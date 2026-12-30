@@ -28,7 +28,6 @@ import {
 } from '../../../sql-parser/index.ts';
 import { renderTemplate } from '../../twig/render.ts';
 import { mysqlDieMessage } from '../controllers/server/mysql-die.ts';
-import { loadParserContext } from '../controllers/table-data/relation.ts';
 import {
 	generatorState,
 	getDocumentationLink,
@@ -111,7 +110,6 @@ function commonUrlParams(context: PmaContext): Record<string, unknown> {
 
 /** ParseAnalyze::sqlQuery(): the analysis plus the db and table the query targets. */
 export function parseAnalyze(context: PmaContext, sqlQuery: string, db: string): [AnalyzedQuery, string, string] {
-	loadParserContext(context);
 	const analyzed = Query.getAll(sqlQuery);
 	let table = '';
 	let targetDb = db;
@@ -204,11 +202,9 @@ export class Sql {
 				return [analyzed, sqlQuery];
 			}
 			const column = String(sortCol).replaceAll(`${backquote(table)}.`, '');
-			loadParserContext(this.context);
 			const fullSqlQuery = Query.replaceClause(statement, list, `ORDER BY ${column}`);
 			return [Query.getAll(fullSqlQuery), fullSqlQuery];
 		}
-		loadParserContext(this.context);
 		await tableObject.setUiProp(PROP_SORTED_COLUMN, Query.getClause(statement, list, 'ORDER BY'));
 		return [analyzed, sqlQuery];
 	}
@@ -285,7 +281,6 @@ export class Sql {
 			one.expr = '1';
 			statement.expr[0] = one;
 		}
-		loadParserContext(this.context);
 		const value = await this.context.dbi.fetchValue(`SELECT COUNT(*) FROM (${statement.build()} ) as cnt`);
 		return value === false ? 0 : Number(value);
 	}
@@ -577,7 +572,6 @@ export class Sql {
 		display.setConfigParamsForDisplayTable(analyzed);
 		let fullSqlQuery = sqlQuery;
 		if (isAppendLimitClause(analyzed, this.tmpval.max_rows) && analyzed.statement !== undefined && analyzed.parser !== undefined) {
-			loadParserContext(context);
 			fullSqlQuery = Query.replaceClause(analyzed.statement, analyzed.parser.list, `LIMIT ${this.tmpval.pos}, ${this.tmpval.max_rows}`);
 		}
 		context.response.globals.reload = await this.hasCurrentDbChanged(db);

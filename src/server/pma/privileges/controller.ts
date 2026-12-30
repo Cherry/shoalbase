@@ -482,7 +482,7 @@ class PrivilegesActions {
 		let title: string;
 		if (selected === undefined) {
 			title = `User \`${htmlspecialchars(username)}\`@\`${htmlspecialchars(hostname)}\``;
-			exportText += await this.privileges.getGrants(username, hostname);
+			exportText += htmlspecialchars(await this.privileges.getGrants(username, hostname));
 		} else {
 			title = 'Privileges';
 			// array_unique() of a string is a TypeError.
@@ -492,7 +492,7 @@ class PrivilegesActions {
 			for (const exportUser of new Set(selected.map(String))) {
 				const [user, host] = exportUserParts(exportUser);
 				exportText += `# Privileges for \`${htmlspecialchars(user)}\`@\`${htmlspecialchars(host)}\`\n\n`;
-				exportText += `${await this.privileges.getGrants(user, host)}\n`;
+				exportText += `${htmlspecialchars(await this.privileges.getGrants(user, host))}\n`;
 			}
 		}
 		return [title, `${exportText.trim()}</textarea>`];

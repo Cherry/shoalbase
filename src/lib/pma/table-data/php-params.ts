@@ -46,7 +46,8 @@ function assign(root: PhpArray, path: string[], value: string): void {
 	let node = root;
 	for (const segment of path.slice(0, -1)) {
 		const key = useKey(node, segment);
-		const child = node[key];
+		// Own keys only: an inherited name such as constructor is just another array key in PHP.
+		const child = Object.hasOwn(node, key) ? node[key] : undefined;
 		if (typeof child === 'object') {
 			node = child;
 		} else {
@@ -82,7 +83,7 @@ export function phpGet(value: PhpValue | undefined, ...path: (string | number)[]
 		if (node === undefined || typeof node === 'string') {
 			return undefined;
 		}
-		node = node[String(key)];
+		node = Object.hasOwn(node, String(key)) ? node[String(key)] : undefined;
 	}
 	return node;
 }

@@ -3,6 +3,7 @@ import { htmlspecialchars } from '../../twig/php.ts';
 import { backquote } from '../../twig/sanitize.ts';
 import { phpJsonEncode } from '../json.ts';
 import { phpCompareStrings } from '../php-compare.ts';
+import { ownEntry } from '../session.ts';
 import { sprintf } from '../sprintf.ts';
 import { extractColumnSpec } from '../table-structure/column-spec.ts';
 
@@ -191,8 +192,7 @@ export function newTables3Nf(dependencies: Record<string, string[]>, tables: Rec
 			columnLists.push(columns);
 			html += `<p><input type="text" name="${htmlspecialchars(tableName)}" value="${htmlspecialchars(tableName)}">( <u>${htmlspecialchars(key)}</u>`
 				+ `${dependents.length > 0 ? ', ' : ''}${htmlspecialchars(dependents.join(', '))} )`;
-			newTables[table] ??= {};
-			newTables[table][tableName] = { pk: key, nonpk: dependents.join(', ') };
+			ownEntry(newTables, table)[tableName] = { pk: key, nonpk: dependents.join(', ') };
 			index++;
 			tableName = `table${index}`;
 		}

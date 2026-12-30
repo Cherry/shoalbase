@@ -112,6 +112,14 @@ export class PmaSession {
 	}
 }
 
+/** `record[key] ??= {}` for database and table names, which may be __proto__ or constructor and must not reach the shared prototype. */
+export function ownEntry<T extends object>(record: Record<string, T>, key: string | number): T {
+	if (!Object.hasOwn(record, key)) {
+		Object.defineProperty(record, key, { value: {}, configurable: true, enumerable: true, writable: true });
+	}
+	return record[key];
+}
+
 /** RecentFavoriteTable's session list for a server; reading an absent list does not store an empty one, so the session stays unchanged. */
 export function tableList(session: PmaSession, type: 'recent' | 'favorite', server: number, create = false): TableRef[] {
 	const key = `${type}Tables` as const;

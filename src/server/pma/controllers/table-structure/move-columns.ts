@@ -3,12 +3,7 @@ import { render } from './common.ts';
 import { Message } from '../../../../lib/pma/message.ts';
 import { nestedParams, phpArray, phpValues } from '../../../../lib/pma/table-data/php-params.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
-import {
-	Context,
-	CreateDefinition,
-	CreateStatement,
-	Parser,
-} from '../../../../sql-parser/index.ts';
+import { CreateDefinition, CreateStatement, Parser } from '../../../../sql-parser/index.ts';
 import { Table } from '../../core/table.ts';
 
 import type { PmaContext } from '../../core/context.ts';
@@ -56,8 +51,6 @@ export async function moveColumnsController(context: PmaContext): Promise<Respon
 	const columns = phpValues(moveColumns).map(value => (typeof value === 'string' ? value : ''));
 	await dbi.selectDb(context.db);
 	const createTableSql = await Table.get(context, context.table, context.db).showCreate();
-	// The parser keywords are global state, so they are loaded right before parsing.
-	Context.loadClosest(`${dbi.isMariaDB() ? 'MariaDb' : 'MySql'}${dbi.getVersion()}`);
 	const sqlQuery = generateAlterTableSql(createTableSql, columns);
 	if (sqlQuery === null) {
 		response.setRequestStatus(false);

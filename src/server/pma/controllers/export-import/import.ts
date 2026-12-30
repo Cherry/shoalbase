@@ -36,7 +36,6 @@ import {
 	parseAnalyze,
 	requestGoto,
 } from '../../display/sql.ts';
-import { loadParserContext } from '../../plugins/export/engine.ts';
 import {
 	ImportDie,
 	type ImportPlugin,
@@ -127,7 +126,6 @@ async function isTableTransactional(context: PmaContext, name: string): Promise<
 
 /** Import::checkIfRollbackPossible(). */
 async function checkIfRollbackPossible(context: PmaContext, sqlQuery: string): Promise<boolean> {
-	loadParserContext(context);
 	const statement = new Parser(sqlQuery).statements[0];
 	if (statement === undefined) {
 		return true;

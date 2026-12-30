@@ -67,11 +67,12 @@ async function csvSize(context: PmaContext, table: TableRow): Promise<number> {
 	const name = String(table.TABLE_NAME);
 	const where = `WHERE TABLE_SCHEMA = '${dbi.escapeString(db)}' AND TABLE_NAME = '${dbi.escapeString(name)}'`;
 	const columnCount = toNumber(await dbi.fetchValue(`SELECT COUNT(COLUMN_NAME) FROM INFORMATION_SCHEMA.COLUMNS ${where} AND NUMERIC_SCALE IS NULL;`));
-	const columnNames = await dbi.fetchValue(`SELECT GROUP_CONCAT(COLUMN_NAME) FROM INFORMATION_SCHEMA.COLUMNS ${where};`);
+	// Upstream puts the names in the query as they are, so a column's name could carry SQL of its own.
+	const columnNames = await dbi.getColumnNames(db, name);
 	await dbi.query('SET SESSION group_concat_max_len = 10 * 1024 * 1024');
 	const dataLength = toNumber(await dbi.fetchValue(`
                 SELECT SUM(CHAR_LENGTH(REPLACE(REPLACE(REPLACE(
-                    CONCAT_WS(',', ${String(columnNames || '')}),
+                    CONCAT_WS(',', ${columnNames.map(column => backquote(column)).join(',')}),
                     UNHEX('0A'), 'nn'), UNHEX('22'), 'nn'), UNHEX('5C'), 'nn'
                 ))) FROM ${backquote(db)}.${backquote(name)}`));
 	const rows = toNumber(table.TABLE_ROWS);

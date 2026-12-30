@@ -16,11 +16,14 @@ export interface PmaRequest {
 	tokenMismatch: boolean;
 }
 
+// PHP arrays have no prototype, but here a name such as __proto__[x] would write to the one every request in the isolate shares.
+const PROTOTYPE_NAME = /(?:^|\[)__proto__(?:[[\]]|$)/;
+
 /** Collects repeated keys (and PHP-style `name[]` keys) into arrays, the way PHP builds $_GET and $_POST. */
 export const paramsFrom = (entries: Iterable<[string, unknown]>): RequestParams => {
 	const params: RequestParams = {};
 	for (const [rawKey, rawValue] of entries) {
-		if (typeof rawValue !== 'string') {
+		if (typeof rawValue !== 'string' || PROTOTYPE_NAME.test(rawKey)) {
 			continue;
 		}
 		const isList = rawKey.endsWith('[]');
