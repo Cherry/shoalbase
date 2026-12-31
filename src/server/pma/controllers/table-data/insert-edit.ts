@@ -463,7 +463,8 @@ export async function setSessionForEditNext(context: PmaContext, oneWhereClause:
 	const localQuery = `SELECT * FROM ${backquote(context.db)}.${backquote(context.table)} WHERE ${oneWhereClause.replaceAll('` =', '` >')} LIMIT 1;`;
 	const result = await context.dbi.query(localQuery);
 	const row = result.fetchRow() ?? [];
-	const [uniqueCondition] = getUniqueCondition(result.getFieldsMeta(), row, { forceUnique: true, isView: () => false, escapeString });
+	const isView = await Table.get(context, context.table, context.db).isView();
+	const [uniqueCondition] = getUniqueCondition(result.getFieldsMeta(), row, { forceUnique: true, isView: () => isView, escapeString });
 	if (uniqueCondition !== '') {
 		context.session.data.edit_next = uniqueCondition;
 	}

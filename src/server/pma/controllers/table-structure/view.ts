@@ -13,7 +13,6 @@ import { CreateStatement, Parser, TokensList } from '../../../../sql-parser/inde
 import { getMessage } from '../../core/generator.ts';
 import { Table } from '../../core/table.ts';
 import { hasDatabase, internalErrorPage } from '../database/common.ts';
-import { loadParserContext } from '../table-data/relation.ts';
 
 import type { PmaContext } from '../../core/context.ts';
 
@@ -37,7 +36,6 @@ async function existingView(context: PmaContext, db: string, table: string): Pro
 	let as: unknown = item?.VIEW_DEFINITION ?? null;
 	// MySQL 8.0 leaves VIEW_DEFINITION empty for views of other definers (upstream issue #16194).
 	if (isEmpty(as)) {
-		loadParserContext(context);
 		const statement = new Parser(createView).statements[0];
 		if (statement instanceof CreateStatement && Array.isArray(statement.body)) {
 			as = TokensList.build(statement.body);
@@ -148,7 +146,7 @@ export async function viewOperationsController(context: PmaContext): Promise<Res
 			if (renamed.ok && renamed.message === '') {
 				return internalErrorPage(context, 'TypeError');
 			}
-			message.addText(renamed.message);
+			message.addHtml(renamed.message);
 			result = renamed.ok;
 			if (renamed.ok) {
 				table = renamed.table;

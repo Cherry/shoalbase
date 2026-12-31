@@ -7,7 +7,10 @@
 		"nodejs_compat",
 		"global_fetch_strictly_public"
 	],
-	"preview_urls": true,
+	// Every version would stay reachable on its own hostname, with the production secrets and outside any Access policy.
+	"preview_urls": false,
+	// Pages run many queries in a row, so run the Worker next to the database rather than next to the user.
+	// "placement": { "region": "aws:eu-west-2" },
 	// PMA_COOKIE_SECRET and PMA_SERVERS are set with `npx wrangler secret put`; see README.md.
 	"assets": {
 		"binding": "ASSETS",

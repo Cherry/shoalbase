@@ -41,7 +41,7 @@ const sources = Object.fromEntries(names.map(name => [name, readFileSync(path.jo
 const asts = new Map<string, unknown>();
 const env = createPmaEnvironment({
 	templates: sources,
-	state: createTemplateState(),
+	state: () => createTemplateState(),
 	cache: {
 		write: async (key, ast) => {
 			asts.set(key, ast);

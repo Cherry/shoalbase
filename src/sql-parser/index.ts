@@ -2,7 +2,7 @@
 // Import from here: it loads the modules in an order that keeps their import cycles harmless.
 export { Token, type TokenValue } from './Token.ts';
 export { TokensList } from './TokensList.ts';
-export { Context } from './Context.ts';
+export { Context, withParserState } from './Context.ts';
 export { Translator } from './Translator.ts';
 export { Core } from './Core.ts';
 export { Lexer } from './Lexer.ts';

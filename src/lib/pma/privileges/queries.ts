@@ -87,11 +87,17 @@ export function getSqlQueriesForDisplayAndAddUser(input: AddUserInput): AddUserQ
 	const slashedPassword = escapeString(input.password);
 	const plugin = post.authentication_plugin;
 	const hasPlugin = plugin !== undefined;
+	const predPassword = post.pred_password;
+	const keepsHash = predPassword === 'keep' && usesCreateUserPassword(server);
 	let createUserStmt = sprintf('CREATE USER \'%s\'@\'%s\'', slashedUsername, slashedHostname);
-	if (!server.isMariaDb && server.version >= 50507 && hasPlugin) {
+	if (keepsHash) {
+		// The hash only works with the plugin that made it. Upstream sends it with BY on MySQL 8, which makes the hash itself the password.
+		const hashPlugin = String(globals.get('plugin'));
+		createUserStmt += server.isMariaDb ? ` IDENTIFIED VIA ${hashPlugin} USING` : ` IDENTIFIED WITH ${hashPlugin} AS`;
+	} else if (!server.isMariaDb && server.version >= 50507 && hasPlugin) {
 		createUserStmt += ` IDENTIFIED WITH ${String(plugin)}`;
 	}
-	if (server.isMariaDb && server.version >= 50200 && hasPlugin && !input.mariaDbPwdPluginActive) {
+	if (!keepsHash && server.isMariaDb && server.version >= 50200 && hasPlugin && !input.mariaDbPwdPluginActive) {
 		createUserStmt += ` IDENTIFIED VIA ${String(plugin)}`;
 	}
 	let createUserReal = createUserStmt;
@@ -102,11 +108,12 @@ export function getSqlQueriesForDisplayAndAddUser(input: AddUserInput): AddUserQ
 	const grantStmt = sprintf('GRANT %s ON *.* TO \'%s\'@\'%s\'', input.privileges.join(', '), slashedUsername, slashedHostname);
 	let realSqlQuery = grantStmt;
 	let sqlQuery = grantStmt;
-	const predPassword = post.pred_password;
 	const isMySql8 = needsAlterUser(server.isMariaDb, server.version);
 	if (usesCreateUserPassword(server)) {
 		createUserStmt = createUserStmt.replaceAll('%', '%%');
-		if (server.isMariaDb && !input.mariaDbPwdPluginActive && hasPlugin) {
+		if (keepsHash) {
+			createUserStmt += ' \'%s\'';
+		} else if (server.isMariaDb && !input.mariaDbPwdPluginActive && hasPlugin) {
 			createUserStmt += ' USING \'%s\'';
 		} else if (server.isMariaDb || (isMySql8 && !createUserStmt.includes('IDENTIFIED'))) {
 			// MariaDB without the USING form, or MySQL 8 when no plugin was posted.
@@ -122,8 +129,8 @@ export function getSqlQueriesForDisplayAndAddUser(input: AddUserInput): AddUserQ
 		} else if (predPassword === 'none') {
 			password = '';
 		} else if ((server.isMariaDb && input.mariaDbPwdPluginActive) || isMySql8) {
-			// MySQL 8 and MariaDB's password check plugins take the cleartext password, unescaped as upstream sends it.
-			password = String(post.pma_pw ?? '');
+			// MySQL 8 and MariaDB's password check plugins take the cleartext password. Upstream does not escape it, so a quote breaks out.
+			password = escapeString(String(post.pma_pw ?? ''));
 		}
 		createUserReal = sprintf(createUserStmt, password);
 		createUserShow = sprintf(createUserStmt, '***');

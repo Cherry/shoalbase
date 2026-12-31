@@ -23,7 +23,6 @@ import {
 import { requestGoto } from '../../display/sql.ts';
 import { disableResponse } from '../database/common.ts';
 import { mysqlDieMessage } from '../server/mysql-die.ts';
-import { loadParserContext } from '../table-data/relation.ts';
 import { checkDbTableExists } from '../table-structure/common.ts';
 
 import type { PmaContext } from '../../core/context.ts';
@@ -38,7 +37,6 @@ async function lintController(context: ControllerContext): Promise<Response> {
 	const options = nestedParams(request.post).options;
 	const editorType = typeof options === 'object' ? options.editorType : undefined;
 	await context.dbi.connect();
-	loadParserContext(context);
 	const lints = lintForEditor(sqlQuery, editorType);
 	response.disable();
 	for (const [name, value] of jsonHttpHeaders(new Date())) {
@@ -52,7 +50,6 @@ async function lintController(context: ControllerContext): Promise<Response> {
 async function sqlFormatController(context: ControllerContext): Promise<Response> {
 	const sql = scalar(context.request.post.sql) ?? '';
 	await context.dbi.connect();
-	loadParserContext(context);
 	context.response.addJSON({ sql: Formatter.format(sql) });
 	return context.response.response();
 }

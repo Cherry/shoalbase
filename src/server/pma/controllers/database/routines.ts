@@ -32,7 +32,12 @@ import { formatSql } from '../../../../lib/pma/table-structure/sql-format.ts';
 import { getSupportedDatatypesHtml, getSupportedDatatypesList } from '../../../../lib/pma/table-structure/types.ts';
 import { htmlspecialchars } from '../../../../lib/twig/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
-import { Context } from '../../../../sql-parser/index.ts';
+import {
+	type RoutineGrants,
+	type RoutineName,
+	backupRoutinePrivileges,
+	restoreRoutinePrivileges,
+} from '../../core/adjust-privileges.ts';
 import { getCharsets } from '../../core/charsets.ts';
 import { getMessage } from '../../core/generator.ts';
 import { currentUserHasPrivilege } from '../../shell/menu.ts';
@@ -40,16 +45,13 @@ import { currentUserHasPrivilege } from '../../shell/menu.ts';
 import type { EditConfig } from '../../../../lib/pma/table-data/insert-edit.ts';
 import type { ServerKind } from '../../../../lib/pma/table-structure/types.ts';
 import type { PmaContext } from '../../core/context.ts';
+import type { DbiValue } from '../../core/dbi.ts';
 
+const NO_GRANTS: RoutineGrants = { columns: [], rows: [] };
 const FAILED_QUERY = 'The following query has failed: "%s"';
 
 function serverKind(context: PmaContext): ServerKind {
 	return { type: context.dbi.isMariaDB() ? 'MariaDB' : 'MySQL', version: context.dbi.getVersion() };
-}
-
-/** DatabaseInterface::postConnect() loads the parser context; ours is global, so it is loaded right before parsing. */
-function loadParserContext(context: PmaContext): void {
-	Context.loadClosest(`${context.dbi.isMariaDB() ? 'MariaDb' : 'MySql'}${context.dbi.getVersion()}`);
 }
 
 /** What PHP echoes before an exit, which only becomes the page when nothing was added with addHTML(). */
@@ -78,7 +80,6 @@ async function getDataFromName(context: PmaContext, name: unknown, type: unknown
 	if (definition === null) {
 		return null;
 	}
-	loadParserContext(context);
 	// eslint-disable-next-line antislop/no-chained-type-assertions -- the SELECT above names exactly the RoutineRow columns, but the DBI returns untyped rows.
 	return routineDataFromDefinition(row as unknown as RoutineRow, definition, all);
 }
@@ -98,7 +99,6 @@ async function getRow(context: PmaContext, routine: RoutineInfo, rowClass = ''):
 	const definition = await getDefinition(context, db, routine.type as 'PROCEDURE', routine.name);
 	let executeAction = '';
 	if (definition !== null) {
-		loadParserContext(context);
 		const params = routineParameters(definition);
 		if (hasExecutePrivilege) {
 			executeAction = needsExecuteDialog(routine.type, params) ? 'execute_dialog' : 'execute_routine';
@@ -213,18 +213,22 @@ function supportedDatatypes(context: PmaContext): string[] {
 	return getSupportedDatatypesList(serverKind(context));
 }
 
-/** Routines::create(), after the old routine was dropped; privileges are never adjusted because that needs RELOAD. */
-async function recreate(context: PmaContext, routineQuery: string, createRoutine: string | null, itemName: string): Promise<[string[], Message | null]> {
+/** Routines::create(), after the old routine was dropped. */
+async function recreate(context: PmaContext, routineQuery: string, createRoutine: string | null, original: RoutineName, grants: RoutineGrants): Promise<[string[], Message | null]> {
 	const { dbi } = context;
 	if (await dbi.tryQuery(routineQuery) === false) {
 		const errors = [`${sprintf(FAILED_QUERY, htmlspecialchars(routineQuery))}<br>MySQL said: ${dbi.getError()}`];
 		if (await dbi.tryQuery(createRoutine ?? '') === false) {
 			errors.push(`Sorry, we failed to restore the dropped routine.<br>The backed up query was:"${htmlspecialchars(createRoutine ?? '')}"<br>MySQL said: ${dbi.getError()}`);
+		} else {
+			await restoreRoutinePrivileges(context, grants, original);
 		}
 		return [errors, null];
 	}
-	const message = Message.success('Routine %1$s has been modified.');
-	message.addParam(backquote(itemName));
+	const { item_name: name, item_type: type } = context.request.post;
+	const adjusted = await restoreRoutinePrivileges(context, grants, { name: requestString(name), type: requestString(type) });
+	const message = Message.success(adjusted ? 'Routine %1$s has been modified. Privileges have been adjusted.' : 'Routine %1$s has been modified.');
+	message.addParam(backquote(requestString(name)));
 	return [[], message];
 }
 
@@ -255,11 +259,13 @@ async function handleRequestCreateOrEdit(context: PmaContext): Promise<Response 
 		} else {
 			const originalName = requestString(post.item_original_name);
 			const createRoutine = await getDefinition(context, db, originalType, originalName);
+			const original = { name: originalName, type: originalType };
+			const grants = phpEmpty(post.item_adjust_privileges) ? NO_GRANTS : await backupRoutinePrivileges(context, original);
 			const dropRoutine = `DROP ${originalType} ${backquote(originalName)};\n`;
 			if (await dbi.tryQuery(dropRoutine) === false) {
 				errors.push(`${sprintf(FAILED_QUERY, htmlspecialchars(dropRoutine))}<br>MySQL said: ${dbi.getError()}`);
 			} else {
-				const [newErrors, modified] = await recreate(context, routineQuery, createRoutine, itemName);
+				const [newErrors, modified] = await recreate(context, routineQuery, createRoutine, original, grants);
 				if (newErrors.length === 0) {
 					sqlQuery = dropRoutine + routineQuery;
 					message = modified ?? undefined;
@@ -366,12 +372,12 @@ async function handleEditor(context: PmaContext, echoed: Echo): Promise<Response
 }
 
 /** Routines::browseRow(). */
-function browseRow(row: Record<string, unknown>): string {
-	return Object.values(row).map(value => `<td>${value === null ? '<i>NULL</i>' : htmlspecialchars(value)}</td>`).join('');
+function browseRow(row: DbiValue[]): string {
+	return row.map(value => `<td>${value === null ? '<i>NULL</i>' : htmlspecialchars(value)}</td>`).join('');
 }
 
 /** Runs the queries one by one as mysqli's multi_query() would: false as soon as one fails. */
-async function runQueries(context: PmaContext, queries: string[], onResult: (rows: Record<string, unknown>[], fields: string[]) => void): Promise<boolean> {
+async function runQueries(context: PmaContext, queries: string[], onResult: (rows: DbiValue[][], fields: string[]) => void): Promise<boolean> {
 	// mysqli refuses an empty multi-query outright.
 	const statements = queries.length === 0 ? [''] : queries;
 	for (const statement of statements) {
@@ -380,7 +386,7 @@ async function runQueries(context: PmaContext, queries: string[], onResult: (row
 			return false;
 		}
 		for (const result of results) {
-			onResult(result.fetchAllAssoc(), result.getFieldNames());
+			onResult(result.fetchAllRows(), result.getFieldNames());
 		}
 	}
 	return true;

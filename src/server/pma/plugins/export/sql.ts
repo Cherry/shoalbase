@@ -268,7 +268,6 @@ export class ExportSql extends ExportPlugin {
 			} else if (createQuery.indexOf('(\r ') > 0) {
 				createQuery = createQuery.replaceAll('\r', () => crlf);
 			}
-			this.run.loadParserContext();
 			if (view) {
 				createQuery = createQuery.replaceAll(`${backquote(db)}.`, '');
 				const statement = new Parser(createQuery).statements[0];
@@ -583,7 +582,6 @@ export class ExportSql extends ExportPlugin {
 
 	/** ExportSql::replaceWithAliases(): the rebuilt query and whether an alias was applied. */
 	replaceWithAliases(delimiter: string | null, sqlQuery: string, aliases: ExportAliases, db: string): [string, boolean] {
-		this.run.loadParserContext();
 		const parser = new Parser(delimiter === null || delimiter === '' ? sqlQuery : `DELIMITER ${delimiter}\n${sqlQuery}`);
 		const statement = parser.statements[0] as CreateStatement | undefined;
 		if (statement === undefined) {

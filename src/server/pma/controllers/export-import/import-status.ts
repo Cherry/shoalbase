@@ -17,7 +17,6 @@ import {
 	UpdateStatement,
 } from '../../../../sql-parser/index.ts';
 import { signSqlQuery } from '../../core/sql-signature.ts';
-import { loadParserContext } from '../../plugins/export/engine.ts';
 
 import type { ImportMessage } from './import.ts';
 import type { PmaContext } from '../../core/context.ts';
@@ -136,7 +135,6 @@ function simulatedQuery(parser: Parser, statement: DeleteStatement | UpdateState
 const simulateDmlController: Controller = async (context) => {
 	const { dbi, response, request } = context;
 	const delimiter = typeof request.post.sql_delimiter === 'string' ? request.post.sql_delimiter : ';';
-	loadParserContext(context);
 	const lexer = new Lexer(response.globals.sqlQuery, false, delimiter);
 	const parser = new Parser(new TokensList(lexer.list.tokens.filter(token => token.type !== Token.TYPE_COMMENT)));
 	const data: Record<string, unknown>[] = [];

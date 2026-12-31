@@ -4,13 +4,15 @@ import { shellConfig } from '../../../../lib/pma/config.ts';
 import { pageHttpHeaders } from '../../../../lib/pma/header.ts';
 import { Message } from '../../../../lib/pma/message.ts';
 import { getAvailableMimeTypes, getDescription } from '../../../../lib/pma/transformations.ts';
-import { htmlspecialchars } from '../../../../lib/twig/php.ts';
 import { backquote, sanitizeMessage } from '../../../../lib/twig/sanitize.ts';
 import { renderTemplate } from '../../../twig/render.ts';
 import { generatorState } from '../../core/generator.ts';
 import { checkSqlQuerySignature } from '../../core/sql-signature.ts';
 
 import type { PmaContext } from '../../core/context.ts';
+
+/** The types a browser may show in place: none of them can run scripts. */
+const INLINE_TYPES = new Set(['image/gif', 'image/jpeg', 'image/png', 'image/webp']);
 
 export async function overviewController(context: PmaContext): Promise<Response> {
 	const { response } = context;
@@ -79,12 +81,9 @@ export async function wrapperController(context: PmaContext): Promise<Response> 
 		return response.response();
 	}
 	const transformKey = typeof params.transform_key === 'string' ? params.transform_key : '';
-	const ct = typeof params.ct === 'string' ? params.ct : '';
-	let mimeType = ct === '' ? 'application/octet-stream' : ct;
-	// PHP adds the default charset to text types without one.
-	if (mimeType.toLowerCase().startsWith('text/') && !mimeType.toLowerCase().includes('charset')) {
-		mimeType += ';charset=utf-8';
-	}
+	const ct = typeof params.ct === 'string' ? params.ct.toLowerCase() : '';
+	// Upstream sends any type the URL asks for, so a link to stored SVG or XML would run its scripts on this origin.
+	const mimeType = INLINE_TYPES.has(ct) ? ct : 'application/octet-stream';
 	const headers = new Map<string, [string, string]>();
 	setHeaders(headers, pageHttpHeaders(shellConfig(context.config), new Date()));
 	setHeaders(headers, noCacheHeaders(new Date()));
@@ -92,17 +91,14 @@ export async function wrapperController(context: PmaContext): Promise<Response> 
 	if (filename !== '') {
 		setHeaders(headers, [['Content-Description', 'File Transfer'], ['Content-Disposition', `attachment; filename="${filename}"`]]);
 	}
-	setHeaders(headers, [['Content-Type', mimeType], ['Content-Transfer-Encoding', 'binary']]);
+	setHeaders(headers, [['Content-Type', mimeType], ['Content-Transfer-Encoding', 'binary'], ['X-Content-Type-Options', 'nosniff']]);
 	if (params.resize !== undefined) {
 		return new Response(null, { headers: headers.values().toArray() });
 	}
 	const value = row[transformKey] ?? '';
 	const field = result.getFieldsMeta().find(meta => meta.name === transformKey);
 	// Binary columns arrive as latin1 strings that hold the raw bytes.
-	let body = new Uint8Array(Buffer.from(value, field?.charsetnr === 63 ? 'latin1' : 'utf8'));
-	if (mimeType.toLowerCase().includes('html')) {
-		body = new TextEncoder().encode(htmlspecialchars(value));
-	}
+	const body = new Uint8Array(Buffer.from(value, field?.charsetnr === 63 ? 'latin1' : 'utf8'));
 	return new Response(body, { headers: headers.values().toArray() });
 }
 

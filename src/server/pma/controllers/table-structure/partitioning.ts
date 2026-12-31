@@ -7,7 +7,7 @@ import { nestedParams } from '../../../../lib/pma/table-data/php-params.ts';
 import { CreateAddField } from '../../../../lib/pma/table-structure/create-add-field.ts';
 import { type PartitionDetails, getPartitionDetails, partitionDetailsFromStatement } from '../../../../lib/pma/table-structure/partition-definition.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
-import { Context, CreateStatement, Parser } from '../../../../sql-parser/index.ts';
+import { CreateStatement, Parser } from '../../../../sql-parser/index.ts';
 import { getMessage } from '../../core/generator.ts';
 import { getPageSettings } from '../../core/page-settings.ts';
 import { getStorageEngineArray } from '../../core/storage-engine.ts';
@@ -17,13 +17,10 @@ import type { PmaContext } from '../../core/context.ts';
 
 /** PartitioningController::extractPartitionDetails(). */
 async function extractPartitionDetails(context: PmaContext): Promise<PartitionDetails | null> {
-	const { dbi } = context;
 	const createTable = await Table.get(context, context.table, context.db).showCreate();
 	if (createTable === '') {
 		return null;
 	}
-	// The parser keywords are global state, so they are loaded right before parsing.
-	Context.loadClosest(`${dbi.isMariaDB() ? 'MariaDb' : 'MySql'}${dbi.getVersion()}`);
 	const statement = new Parser(createTable).statements[0];
 	return partitionDetailsFromStatement(statement instanceof CreateStatement ? statement : {});
 }

@@ -59,7 +59,7 @@ describe('getSqlQueriesForDisplayAndAddUser', () => {
 	it('uses IDENTIFIED WITH ... BY with the cleartext password and ALTER USER on MySQL 8', () => {
 		const post = { authentication_plugin: 'caching_sha2_password', pred_password: 'userdefined', pma_pw: 'p\'w', Grant_priv: 'Y', max_questions: '3', ssl_type: 'ANY' };
 		const sql = addUser({ post, hostname: '10.%' });
-		expect(sql.createUserReal).toBe('CREATE USER \'u\'@\'10.%\' IDENTIFIED WITH caching_sha2_password BY \'p\'w\';');
+		expect(sql.createUserReal).toBe(String.raw`CREATE USER 'u'@'10.%' IDENTIFIED WITH caching_sha2_password BY 'p\'w';`);
 		expect(sql.createUserShow).toBe('CREATE USER \'u\'@\'10.%\' IDENTIFIED WITH caching_sha2_password BY \'***\';');
 		expect(sql.realSqlQuery).toBe('GRANT SELECT ON *.* TO \'u\'@\'10.%\' WITH GRANT OPTION;');
 		expect(sql.alterRealSqlQuery).toBe('ALTER USER \'u\'@\'10.%\' REQUIRE SSL WITH MAX_QUERIES_PER_HOUR 3;');
@@ -67,9 +67,15 @@ describe('getSqlQueriesForDisplayAndAddUser', () => {
 		expect(sql.passwordSetShow).toBeNull();
 	});
 
-	it('adds IDENTIFIED BY on MySQL 8 when no plugin was posted, and keeps a copied hash', () => {
-		const sql = addUser({ post: { pred_password: 'keep' }, password: 'h\'ash' });
-		expect(sql.createUserReal).toBe(String.raw`CREATE USER 'u'@'%' IDENTIFIED BY 'h\'ash';`);
+	it('gives a copied account the hash and the plugin of the original, whatever plugin the form posts', () => {
+		const copy = { post: { pred_password: 'keep', authentication_plugin: 'sha256_password' }, password: 'h\'ash', globals: new Map([['plugin', 'caching_sha2_password']]) };
+		expect(addUser(copy).createUserReal).toBe(String.raw`CREATE USER 'u'@'%' IDENTIFIED WITH caching_sha2_password AS 'h\'ash';`);
+		expect(addUser({ ...copy, server: MARIADB, mariaDbPwdPluginActive: true }).createUserReal).toBe(String.raw`CREATE USER 'u'@'%' IDENTIFIED VIA caching_sha2_password USING 'h\'ash';`);
+	});
+
+	it('adds IDENTIFIED BY on MySQL 8 when no plugin was posted', () => {
+		const sql = addUser({ post: { pred_password: 'none' } });
+		expect(sql.createUserReal).toBe('CREATE USER \'u\'@\'%\' IDENTIFIED BY \'\';');
 		expect(sql.alterSqlQuery).toBe('ALTER USER \'u\'@\'%\' REQUIRE NONE;');
 		expect(addUser({ post: { pred_password: 'userdefined' } }).createUserReal).toBe('CREATE USER \'u\'@\'%\' IDENTIFIED BY \'\';');
 	});

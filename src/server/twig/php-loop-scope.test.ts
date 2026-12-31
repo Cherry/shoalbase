@@ -6,7 +6,7 @@ import { phpScopedNodeExecutor } from './php-loop-scope';
 import { createTemplateState } from './state';
 
 async function render(templates: Record<string, string>): Promise<string> {
-	const env = createPmaEnvironment({ templates, state: createTemplateState({}) });
+	const env = createPmaEnvironment({ templates, state: () => createTemplateState({}) });
 	const template = await env.loadTemplate('t.twig');
 	return template.render(env, {}, { nodeExecutor: phpScopedNodeExecutor });
 }

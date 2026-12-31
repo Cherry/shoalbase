@@ -86,8 +86,8 @@ export interface TableAltersInput {
 const isEmpty = (value: unknown): boolean => [undefined, null, '', '0'].includes(value as never);
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 
-// PHP's urldecode(): plus signs become spaces.
-function urldecode(value: string): string {
+/** PHP's urldecode(): plus signs become spaces. */
+export function urldecode(value: string): string {
 	try {
 		return decodeURIComponent(value.replaceAll('+', ' '));
 	} catch {

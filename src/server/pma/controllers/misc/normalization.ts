@@ -186,7 +186,14 @@ async function runQueries(context: PmaContext, queries: string[]): Promise<{ err
 async function stepResponse(context: PmaContext, post: Json): Promise<Response | null> {
 	const { db, dbi, response, table } = context;
 	if (post.createNewTables2NF !== undefined) {
-		const queries = newTables2NfQueries(decodeJson(post.pd, {}), decodeJson(post.newTablesName, {}), table);
+		const partialDependencies = decodeJson<Record<string, string[]>>(post.pd, {});
+		// Without dependencies the only statement left would drop the table, so a damaged request must end here.
+		if (Object.keys(partialDependencies).length === 0) {
+			response.setRequestStatus(false);
+			response.addJSON('message', Message.error('Error in processing!'));
+			return response.response();
+		}
+		const queries = newTables2NfQueries(partialDependencies, decodeJson(post.newTablesName, {}), table);
 		const headText = `<h3>${sprintf('The second step of normalization is complete for table \'%1$s\'.', htmlspecialchars(table))}</h3>`;
 		if (queries.length === 0) {
 			response.addJSON({ legendText: 'End of step', headText, queryError: false });

@@ -30,7 +30,7 @@ export function nestedParam(post: Record<string, unknown>, name: string): unknow
 		let node = root;
 		let last = name;
 		for (const part of path) {
-			if (typeof node[last] !== 'object' || node[last] === null || Array.isArray(node[last])) {
+			if (!Object.hasOwn(node, last) || typeof node[last] !== 'object' || node[last] === null || Array.isArray(node[last])) {
 				node[last] = {};
 			}
 			node = node[last] as Nested;

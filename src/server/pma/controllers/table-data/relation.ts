@@ -8,22 +8,11 @@ import {
 } from '../../../../lib/pma/table-data/relation.ts';
 import { getTypeClass } from '../../../../lib/pma/table-data/types.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
-import {
-	Context,
-	CreateStatement,
-	Parser,
-	Table as TableUtils,
-} from '../../../../sql-parser/index.ts';
+import { CreateStatement, Parser, Table as TableUtils } from '../../../../sql-parser/index.ts';
 import { Table } from '../../core/table.ts';
 
 import type { PmaContext } from '../../core/context.ts';
 import type { DbiRow } from '../../core/dbi.ts';
-
-/** DatabaseInterface::postConnect() picks the parser context closest to the server; it is global state, so set it right before parsing. */
-export function loadParserContext(context: PmaContext): void {
-	const { dbi } = context;
-	Context.loadClosest(`${dbi.isMariaDB() ? 'MariaDb' : 'MySql'}${dbi.getVersion()}`);
-}
 
 /** Relation::getForeigners($db, $table, '', $source). */
 export async function getForeigners(context: PmaContext, db: string, table: string, source = 'both'): Promise<Foreigners> {
@@ -32,7 +21,6 @@ export async function getForeigners(context: PmaContext, db: string, table: stri
 		const showCreate = await Table.get(context, table, db).showCreate();
 		if (showCreate !== '') {
 			await context.dbi.connect();
-			loadParserContext(context);
 			const statement = new Parser(showCreate).statements[0];
 			foreigners.foreign_keys_data = statement instanceof CreateStatement ? TableUtils.getForeignKeys(statement) : [];
 		}

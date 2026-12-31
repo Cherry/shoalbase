@@ -91,7 +91,8 @@ export function arrayWrite(path: string, target: Record<string, unknown>, value:
 	const last = keys.pop() as string;
 	let current = target;
 	for (const key of keys) {
-		if (typeof current[key] !== 'object' || current[key] === null) {
+		// Own keys only: the path can come from a request, and __proto__/x must not write to the prototype every request shares.
+		if (!Object.hasOwn(current, key) || typeof current[key] !== 'object' || current[key] === null) {
 			current[key] = {};
 		}
 		current = current[key] as Record<string, unknown>;

@@ -3,12 +3,17 @@ import { env } from 'cloudflare:workers';
 import { type CookieCipher, createCookieCipher } from '~/lib/auth';
 import { type ServerConfig, loadServers } from '~/lib/servers';
 
-let cipher: Promise<CookieCipher> | undefined;
+// The cipher itself rather than its promise, which would never settle for other requests if the one that made it is cancelled.
+let cipher: CookieCipher | undefined;
 let servers: ServerConfig[] | undefined;
 
-export const cookieCipher = (): Promise<CookieCipher> => {
-	cipher ??= createCookieCipher(env.PMA_COOKIE_SECRET);
-	return cipher;
+export const cookieCipher = async (): Promise<CookieCipher> => {
+	if (cipher !== undefined) {
+		return cipher;
+	}
+	const created = await createCookieCipher(env.PMA_COOKIE_SECRET);
+	cipher = created;
+	return created;
 };
 
 export const configuredServers = (): ServerConfig[] => {

@@ -40,6 +40,11 @@ describe('phpMyAdmin request view', () => {
 		expect(buildPmaRequest('POST', {}, { sql_query: 'x' }, token).post).toEqual({});
 	});
 
+	it('drops names that reach into the prototype every request shares', () => {
+		const hostile = new URLSearchParams([['__proto__[planted]', '1'], ['a[__proto__][planted]', '1'], ['__proto__', '1'], ['a[__proto__x]', 'kept']]);
+		expect(Object.entries(paramsFrom(hostile))).toEqual([['a[__proto__x]', 'kept']]);
+	});
+
 	it('does not let a forged POST body choose a route', () => {
 		expect(buildPmaRequest('POST', {}, { token: 'forged', route: '/logout' }, token).route).toBe('/');
 	});

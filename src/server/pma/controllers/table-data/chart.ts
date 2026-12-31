@@ -1,5 +1,4 @@
 // Port of Controllers\Table\ChartController (/table/chart).
-import { loadParserContext } from './relation.ts';
 import { FieldType } from '../../../../lib/pma/field-metadata.ts';
 import { phpJsonEncode } from '../../../../lib/pma/json.ts';
 import { Message } from '../../../../lib/pma/message.ts';
@@ -84,7 +83,6 @@ async function chartData(context: PmaContext): Promise<Response> {
 		}
 	}
 	await dbi.connect();
-	loadParserContext(context);
 	const statement = new Parser(response.globals.sqlQuery).statements[0];
 	const maxRows = String(request.params.session_max_rows ?? '');
 	const pos = String(request.params.pos ?? '');
@@ -154,13 +152,13 @@ async function chart(context: ControllerContext): Promise<Response> {
 
 	const result = await dbi.tryQuery(sqlQuery);
 	let fieldsMeta: FieldMetadata[] = [];
-	let row: DbiRow = {};
+	let hasRow = false;
 	if (result !== false) {
 		fieldsMeta = result.getFieldsMeta();
-		row = result.fetchAssoc() ?? {};
+		hasRow = result.numRows() > 0;
 	}
-	const keys = Object.keys(row);
-	const numericColumnFound = keys.some((_key, index) => fieldsMeta[index] !== undefined && (fieldsMeta[index].isType(FieldType.INT) || fieldsMeta[index].isType(FieldType.REAL)));
+	const keys = hasRow ? fieldsMeta.map(field => field.name) : [];
+	const numericColumnFound = hasRow && fieldsMeta.some(field => field.isType(FieldType.INT) || field.isType(FieldType.REAL));
 	if (!numericColumnFound) {
 		response.setRequestStatus(false);
 		response.addJSON('message', 'No numeric columns present in the table to plot.');

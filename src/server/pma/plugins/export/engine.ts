@@ -4,7 +4,6 @@ import { BINARY_CHARSET, type FieldMetadata, FieldType } from '../../../../lib/p
 import { phpCompareStrings } from '../../../../lib/pma/php-compare.ts';
 import { htmlspecialchars } from '../../../../lib/twig/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
-import { Context } from '../../../../sql-parser/index.ts';
 
 import type { PluginProperties } from '../../../../lib/pma/export-import/properties.ts';
 import type { PmaContext } from '../../core/context.ts';
@@ -57,13 +56,6 @@ export class ExportOutput {
 	}
 }
 
-/** Context::loadClosest() for the connected server with no SQL mode; call it right before parsing, since the parser state is global. */
-export function loadParserContext(context: PmaContext): void {
-	const { dbi } = context;
-	Context.loadClosest(`${dbi.isMariaDB() ? 'MariaDb' : 'MySql'}${dbi.getVersion()}`);
-	Context.setMode();
-}
-
 /** One export request. */
 export class ExportRun {
 	/** The posted options copied into $GLOBALS by ExportController, plus the ones the plugins set themselves. */
@@ -98,11 +90,6 @@ export class ExportRun {
 
 	write(line: string): boolean {
 		return this.out.write(line);
-	}
-
-	/** Loads the parser context of the connected server, as DatabaseInterface::postConnect() does once per request. */
-	loadParserContext(): void {
-		loadParserContext(this.context);
 	}
 }
 
