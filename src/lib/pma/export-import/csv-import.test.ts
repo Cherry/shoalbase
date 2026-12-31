@@ -1,6 +1,25 @@
 import { describe, expect, it } from 'vitest';
 
-import { invalidCsvOption, parseCsv, unescapeCsvOption } from './csv-import.ts';
+import {
+	type CsvOptions,
+	CsvReader,
+	invalidCsvOption,
+	unescapeCsvOption,
+} from './csv-import.ts';
+
+/** Reads `text` in chunks of `size` characters. */
+function parseCsv(text: string, options: CsvOptions, size = 1_000_000): { rows: (string | null)[][]; formatErrorLine: number | null; } {
+	const reader = new CsvReader(options);
+	const chars = [...text];
+	const rows: (string | null)[][] = [];
+	for (let offset = 0; offset < chars.length && !reader.done; offset += size) {
+		rows.push(...reader.read(chars.slice(offset, offset + size).join('')));
+	}
+	if (!reader.done) {
+		rows.push(...reader.end());
+	}
+	return { rows, formatErrorLine: reader.formatErrorLine };
+}
 
 const defaults = { terminated: ',', enclosed: '"', escaped: '"', newLine: 'auto', maxLinesConstraint: 0 };
 
@@ -70,6 +89,43 @@ describe('parseCsv', () => {
 	it('ignores input without any line end, as upstream never parses that chunk', () => {
 		expect(parseCsv('', defaults).rows).toEqual([]);
 		expect(parseCsv('abc', { ...defaults, newLine: ';' }).rows).toEqual([['abc']]);
+	});
+});
+
+describe('CsvReader', () => {
+	it('returns the same rows however the text is cut into chunks', () => {
+		const texts = [
+			'id,name\r\n1,"a, b"\r\n2,"say ""hi"""\r3,NULL\n4,"multi\r\nline"\r\n\r\n5,\u{1F600}',
+			'1,"open\n2,x\n3,y\n',
+			',,\n,"",\n"a"x,b\n""",""\n',
+			'a||b|c\n|| ||\n"x||y"||z|\n',
+			String.raw`1,"a\"b"\n\,2`,
+		];
+		const variants = [{}, { terminated: '||' }, { escaped: '\\' }, { newLine: '\n' }, { newLine: '|' }, { maxLinesConstraint: 3 }, { enclosed: '' }];
+		for (const text of texts) {
+			for (const variant of variants) {
+				const options = { ...defaults, ...variant };
+				const whole = parseCsv(text, options);
+				for (let size = 1; size < 12; size++) {
+					expect(parseCsv(text, options, size), JSON.stringify([text, variant, size])).toEqual(whole);
+				}
+			}
+		}
+	});
+
+	it('returns rows before the end of the text', () => {
+		const reader = new CsvReader(defaults);
+		expect(reader.read('1,a\n2,b\n3,c')).toEqual([['1', 'a'], ['2', 'b']]);
+		expect(reader.done).toBe(false);
+	});
+
+	it('gives up on a row that never ends', () => {
+		const reader = new CsvReader(defaults);
+		expect(reader.read('1,a\n2,"')).toEqual([['1', 'a']]);
+		for (let chunk = 0; chunk < 50 && !reader.done; chunk++) {
+			expect(reader.read('x'.repeat(500000))).toEqual([]);
+		}
+		expect([reader.done, reader.formatErrorLine]).toEqual([true, 2]);
 	});
 });
 

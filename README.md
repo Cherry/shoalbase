@@ -37,7 +37,7 @@ The Worker reads two secrets. Locally they go in `.dev.vars` (see `.dev.vars.exa
 | `PMA_COOKIE_SECRET` | yes | At least 32 random characters. It encrypts the username cookie, like phpMyAdmin's `blowfish_secret`. Changing it signs everyone out. |
 | `PMA_SERVERS` | yes | A JSON array of the servers users can sign in to. |
 
-Sessions also need the `PMA_SESSIONS` Durable Object binding. It is declared in `wrangler.jsonc` together with its migration, so `wrangler deploy`, `wrangler dev` and the Deploy button create it, and there is nothing to set up. See [Authentication and connections](#authentication-and-connections).
+Sessions and the login limit also need the `PMA_SESSIONS` and `LOGIN_LIMITS` Durable Object bindings. They are declared in `wrangler.jsonc` together with their migrations, so `wrangler deploy`, `wrangler dev` and the Deploy button create them, and there is nothing to set up. See [Authentication and connections](#authentication-and-connections).
 
 Each `PMA_SERVERS` entry has these fields:
 
@@ -69,14 +69,14 @@ Many MySQL and MariaDB servers present self-signed certificates, which the Worke
 
 ### Running it in production
 
-The Worker is reachable by anyone who finds its URL, and like phpMyAdmin it does not limit login attempts. Before you point it at a database that matters:
+The Worker is reachable by anyone who finds its URL. It refuses an address after 20 failed logins in 15 minutes, which slows down guessing but does not replace a sign-in in front of it. Before you point it at a database that matters:
 
 - **Put it behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/)**, or another sign-in of your own, on every hostname it answers on. Version preview URLs are turned off in `wrangler.jsonc`, since each old version would stay reachable on its own hostname with the same secrets.
 - **Use `"ssl": true` for every server.** Without it, queries and results cross the internet in plain text.
-- **Place it near the database.** A page runs 20 to 40 queries one after another, so the distance between the Worker and the database decides how fast it feels. Uncomment `placement` in `wrangler.jsonc` and name the region or host closest to the database.
-- **Use the paid Workers plan.** A page takes 100 to 200 ms of CPU time, more than the free plan allows.
+- **Place it near the database.** A page runs 5 to 20 queries one after another, so the distance between the Worker and the database decides how fast it feels. Uncomment `placement` in `wrangler.jsonc` and name the region or host closest to the database.
+- **Use the paid Workers plan.** A page takes 50 to 150 ms of CPU time, more than the free plan allows. Big imports and exports can need more than the default 30 seconds; raise [`limits.cpu_ms`](https://developers.cloudflare.com/workers/wrangler/configuration/#limits) in `wrangler.jsonc` if they stop halfway.
 - **Know what logs hold.** phpMyAdmin puts SQL in some URLs, so request logs (Workers Logs, Logpush, a proxy in front) can contain it.
-- **Use `mysqldump` for big jobs.** Uploads stop at 2 MiB, and exports are built in memory, so expect them to fail somewhere above 10 MB; see the known differences in [docs/PARITY.md](docs/PARITY.md).
+- **Use `mysqldump` for the biggest jobs.** Imports take files up to 95 MiB, compressed or not, and exports are streamed, so their size is not limited by memory. A few formats still are; see the known differences in [docs/PARITY.md](docs/PARITY.md).
 
 ## Development
 
@@ -113,6 +113,7 @@ Sessions follow phpMyAdmin's cookie authentication, with a Durable Object in pla
 - The `phpMyAdmin` cookie holds a random session id. It names one SQLite-backed Durable Object (`src/server/session-object.ts`, bound as `PMA_SESSIONS`) through a SHA-256 of the id, and that object holds the whole `$_SESSION`: the CSRF token, the access times, user preferences, browse settings and so on.
 - `pmaAuth-<server>` holds the password, AES-GCM encrypted with a random key that only the session object knows, and ends with the browser session. `pmaUser-<server>` holds the username, encrypted with `PMA_COOKIE_SECRET`, for a month, so the login form can fill it in again. Both are `HttpOnly` and `SameSite=Strict`, and are encrypted again on every request, as upstream does.
 - A session expires after `LoginCookieValidity` (1440 seconds, or the user's own preference) without activity in any browser window, and the next request shows phpMyAdmin's inactivity notice. An alarm deletes the object's storage 5 minutes after that, like PHP's session garbage collection.
+- Failed logins are counted per IPv4 address or IPv6 /64 in a second Durable Object (`src/server/login-limiter.ts`, bound as `LOGIN_LIMITS`). After 20 in 15 minutes the login page answers 429 with `Retry-After` until the 15 minutes are over. Successful logins and unreachable servers do not count.
 - Logging in starts a new session with a new id. Logging out deletes the session object and the password cookies, so copies of the cookies stop working at once.
 
 `src/middleware.ts` loads the session with one call to its object at the start of each `index.php` request, and the dispatcher stores what changed with a second call only when `$_SESSION` changed. `npm run test:workers` tests the session object and this request side in workerd, with the real SQLite storage and alarms. Node has no Durable Objects, so `scripts/render-route.ts` (used by `pma-diff` and the crawl) runs the same class on an in-memory stand-in (`scripts/stubs/durable-objects.ts`).

@@ -1,7 +1,7 @@
-// Raw bytes inside export text: binary column values (one char per byte) travel as private-use characters until the file is encoded.
+// Raw bytes inside export text: binary column values (one char per byte) travel as lone surrogates until the file is encoded.
 
-// Bytes 0x80-0xFF map to U+F780-U+F7FF, which UTF-8 text from MySQL practically never contains.
-const BYTE_BASE = 0xF7_00;
+// Bytes 0x80-0xFF map to U+DC80-U+DCFF. Decoded UTF-8 never contains these alone, so no text can be mistaken for a byte.
+const BYTE_BASE = 0xDC_00;
 
 /** Marks the high bytes of a byte string (as the DBI decodes binary columns) so encodeOutput() writes them back unchanged. */
 export function escapeBinary(bytes: string): string {
@@ -9,9 +9,9 @@ export function escapeBinary(bytes: string): string {
 }
 
 /** UTF-8 encodes export text, turning the characters escapeBinary() made back into single bytes. */
-export function encodeOutput(text: string): Uint8Array {
+export function encodeOutput(text: string): Uint8Array<ArrayBuffer> {
 	const encoder = new TextEncoder();
-	const parts = text.split(/([\u{F780}-\u{F7FF}]+)/u);
+	const parts = text.split(/([\u{DC80}-\u{DCFF}]+)/u);
 	const chunks = parts.map((part, index) => {
 		if (index % 2 === 0) {
 			return encoder.encode(part);
@@ -36,8 +36,29 @@ export function validUtf8OrEmpty(text: string): string {
 	}
 }
 
+/** The code point of a well-formed UTF-8 sequence, or null for overlong forms, surrogates and values past U+10FFFF. */
+function sequenceCodePoint(sequence: Uint8Array): number | null {
+	if (sequence.length === 1) {
+		return sequence[0];
+	}
+	let codePoint = sequence[0] & (0xFF >> (sequence.length + 1));
+	for (const byte of sequence.subarray(1)) {
+		codePoint = (codePoint << 6) | (byte & 0x3F);
+	}
+	const surrogate = codePoint >= 0xD8_00 && codePoint <= 0xDF_FF;
+	const smallest = sequence.length === 4 ? 0x1_00_00 : 0x8_00;
+	// Two-byte sequences cannot be overlong here, because 0xC0 and 0xC1 are no lead bytes.
+	if (surrogate || codePoint > 0x10_FF_FF || (sequence.length > 2 && codePoint < smallest)) {
+		return null;
+	}
+	return codePoint;
+}
+
 /** What PHP's htmlspecialchars() with ENT_SUBSTITUTE sees in a byte string: valid UTF-8 decoded, invalid bytes as U+FFFD. */
 export function substituteInvalid(bytes: string): string {
+	if (!/[\u{80}-\u{FF}]/u.test(bytes)) {
+		return bytes;
+	}
 	const data = Uint8Array.from(bytes, character => (character.codePointAt(0) as number) & 0xFF);
 	const lead = (byte: number | undefined): boolean => byte === undefined || byte < 0x80 || (byte >= 0xC2 && byte <= 0xF4);
 	const trail = (byte: number | undefined): boolean => byte !== undefined && byte >= 0x80 && byte <= 0xBF;
@@ -75,13 +96,12 @@ export function substituteInvalid(bytes: string): string {
 			fail(failure(size));
 			continue;
 		}
-		const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-		try {
-			text += decoded.decode(sequence);
-			position += size;
-		} catch {
-			// Overlong forms, surrogates and code points past U+10FFFF take the whole sequence.
+		const codePoint = sequenceCodePoint(sequence);
+		if (codePoint === null) {
 			fail(size);
+		} else {
+			text += String.fromCodePoint(codePoint);
+			position += size;
 		}
 	}
 	return text;

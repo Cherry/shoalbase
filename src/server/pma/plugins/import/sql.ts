@@ -1,7 +1,11 @@
 // Port of Plugins\Import\ImportSql: splits the input into statements with BufferedQuery and runs them one by one.
+import { ImportFileError } from '../../../../lib/pma/export-import/import-errors.ts';
 import { BufferedQuery } from '../../../../sql-parser/index.ts';
 
 import type { ImportPlugin, ImportRun } from './engine.ts';
+
+/** The most characters one statement may have, so that an unclosed quote does not collect the whole file in memory. */
+const STATEMENT_LIMIT = 16_777_216;
 
 const isEmpty = (value: string | false): boolean => [false, '', '0'].includes(value);
 
@@ -30,12 +34,23 @@ export class ImportSql implements ImportPlugin {
 		if (typeof delimiter === 'string') {
 			buffer.setDelimiter(delimiter);
 		}
+		let heldBack = '';
 		while (!run.error) {
 			const statement = buffer.extract();
 			if (isEmpty(statement)) {
-				const data = run.getNextChunk();
-				if (data === true) {
+				if (buffer.query.length > STATEMENT_LIMIT) {
+					throw new ImportFileError('The import stopped at a statement longer than 16 million characters, which can also mean that a quote or comment before it is not closed. Statements before it may already have been run.');
+				}
+				const next = await run.getNextChunk();
+				if (next === true && heldBack === '') {
 					break;
+				}
+				let data = heldBack + (next === true ? '' : next);
+				heldBack = '';
+				// The line feed that belongs to a CR may be at the start of the next chunk.
+				if (next !== true && data.endsWith('\r')) {
+					data = data.slice(0, -1);
+					heldBack = '\r';
 				}
 				// A lone CR becomes LF so every statement is found on any platform.
 				buffer.query += data.replaceAll(/\r($|[^\n])/g, '\n$1');
@@ -45,6 +60,10 @@ export class ImportSql implements ImportPlugin {
 		}
 		while (!run.error && buffer.query !== '' && buffer.query !== '0') {
 			const statement = buffer.extract(true);
+			// A DELIMITER without a value at the end of the file can never be completed.
+			if (statement === false) {
+				break;
+			}
 			if (isEmpty(statement)) {
 				continue;
 			}

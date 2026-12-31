@@ -217,8 +217,8 @@ class RecordLayer {
 					throw new TlsError('TLS record is too large.', 22);
 				}
 				if (this.pending.length >= RECORD_HEADER + length) {
-					const record = this.pending.slice(0, RECORD_HEADER + length);
-					this.pending = this.pending.slice(RECORD_HEADER + length);
+					const record = this.pending.subarray(0, RECORD_HEADER + length);
+					this.pending = this.pending.subarray(RECORD_HEADER + length);
 					return record;
 				}
 			}

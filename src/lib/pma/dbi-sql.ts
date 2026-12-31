@@ -44,7 +44,8 @@ export function escapeString(value: string): string {
 	if (linkState.getStore()?.noBackslashEscapes) {
 		return value.replaceAll('\'', '\'\'');
 	}
-	return Array.from(value, character => escapes[character] ?? character).join('');
+	// eslint-disable-next-line no-control-regex -- MySQL's own escaping covers NUL and Ctrl+Z.
+	return value.replaceAll(/[\0\n\r\u{1A}'"\\]/gu, character => escapes[character]);
 }
 
 /** DatabaseInterface::escapeMysqlLikeString(). */

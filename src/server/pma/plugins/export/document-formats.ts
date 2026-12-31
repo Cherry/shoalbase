@@ -112,15 +112,17 @@ export class ExportMediawiki extends StructureExportPlugin {
 				}
 			}
 		}
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, this.run.out.rowBatch);
+		this.run.write(output);
 		const fieldsMeta = result.getFieldsMeta();
-		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
-			output += '|-\n';
+		await this.eachRow(result, (row) => {
+			let line = '|-\n';
 			for (const [index, value] of row.entries()) {
-				output += ` | ${value === null ? '' : rawCell(value, fieldsMeta[index])}\n`;
+				line += ` | ${value === null ? '' : rawCell(value, fieldsMeta[index])}\n`;
 			}
-		}
-		return this.run.write(`${output}|}\n\n`);
+			this.run.write(line);
+		});
+		return this.run.write('|}\n\n');
 	}
 }
 
@@ -162,7 +164,7 @@ export class ExportTexytext extends StructureExportPlugin {
 	async exportData(db: string, table: string, sqlQuery: string, aliases: ExportAliases): Promise<boolean> {
 		const [, tableAlias] = this.initAlias(aliases, db, table);
 		this.run.write(tableAlias === '' ? '==Dumping data for query result\n\n' : `== Dumping data for table ${tableAlias}\n\n`);
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, this.run.out.rowBatch);
 		const fieldsMeta = result.getFieldsMeta();
 		if (this.run.has('texytext_columns')) {
 			let text = '|------\n';
@@ -172,7 +174,7 @@ export class ExportTexytext extends StructureExportPlugin {
 			this.run.write(`${text}\n|------\n`);
 		}
 		const nullValue = this.run.str('texytext_null');
-		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
+		await this.eachRow(result, (row) => {
 			let text = '';
 			for (const [index, cell] of row.entries()) {
 				let value = ' ';
@@ -186,7 +188,7 @@ export class ExportTexytext extends StructureExportPlugin {
 				text += `|${htmlspecialchars(value).replaceAll('|', '&#124;')}`;
 			}
 			this.run.write(`${text}\n`);
-		}
+		});
 		return true;
 	}
 
@@ -252,7 +254,7 @@ export class ExportLatex extends ExportPlugin {
 	async exportData(db: string, table: string, sqlQuery: string, aliases: ExportAliases): Promise<boolean> {
 		const { crlf, run } = this;
 		const [dbAlias, tableAlias] = this.initAlias(aliases, db, table);
-		const result = await this.dbi.tryQuery(sqlQuery);
+		const result = await this.dbi.tryStream(sqlQuery, run.out.rowBatch);
 		// Upstream calls numFields() on the false a failed query returns.
 		if (result === false) {
 			throw new PhpError('Error');
@@ -280,16 +282,18 @@ export class ExportLatex extends ExportPlugin {
 		} else {
 			run.write(String.raw`\\ \hline`);
 		}
-		for (let record = result.fetchAssoc(); record !== null; record = result.fetchAssoc()) {
-			const values = columns.map((name, index) => {
-				const value = record[name];
-				if (value === null || value === undefined) {
+		// Upstream reads rows by column name, so of two columns with the same name both show the later one.
+		const positions = columns.map(name => columns.lastIndexOf(name));
+		await this.eachRow(result, (record) => {
+			const values = positions.map((position, index) => {
+				const value = record[position];
+				if (value === null) {
 					return run.str('latex_null');
 				}
 				return texEscape(stripslashes(isBinaryField(fieldsMeta[index]) ? escapeBinary(value) : value));
 			});
 			run.write(`${values.join(' & ')}${String.raw` \\ \hline `}${crlf}`);
-		}
+		});
 		return run.write(`${String.raw` \end{longtable}`}${crlf}`);
 	}
 
@@ -415,7 +419,7 @@ export class ExportHtmlword extends StructureExportPlugin {
 		const [, tableAlias] = this.initAlias(aliases, db, table);
 		run.write(`<h2>Dumping data for table ${htmlspecialchars(tableAlias)}</h2>`);
 		run.write('<table width="100%" cellspacing="1">');
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, run.out.rowBatch);
 		const fieldsMeta = result.getFieldsMeta();
 		if (run.has('htmlword_columns')) {
 			let header = '<tr class="print-category">';
@@ -425,7 +429,7 @@ export class ExportHtmlword extends StructureExportPlugin {
 			run.write(`${header}</tr>`);
 		}
 		const nullValue = run.str('htmlword_null');
-		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
+		await this.eachRow(result, (row) => {
 			let line = '<tr class="print-category">';
 			for (const [index, cell] of row.entries()) {
 				let value: string;
@@ -437,7 +441,7 @@ export class ExportHtmlword extends StructureExportPlugin {
 				line += `<td class="print">${value}</td>`;
 			}
 			run.write(`${line}</tr>`);
-		}
+		});
 		return run.write('</table>');
 	}
 
@@ -689,14 +693,14 @@ export class ExportOds extends ExportPlugin {
 
 	async exportData(db: string, table: string, sqlQuery: string, aliases: ExportAliases): Promise<boolean> {
 		const [, tableAlias] = this.initAlias(aliases, db, table);
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, this.run.out.rowBatch);
 		const fieldsMeta = result.getFieldsMeta();
 		const cell = (text: string): string => `<table:table-cell office:value-type="string"><text:p>${text}</text:p></table:table-cell>`;
 		this.buffer += `<table:table table:name="${htmlspecialchars(tableAlias)}">`;
 		if (this.run.has('ods_columns')) {
 			this.buffer += `<table:table-row>${fieldsMeta.map(field => cell(htmlspecialchars(stripslashes(this.columnAlias(aliases, db, table, field.name))))).join('')}</table:table-row>`;
 		}
-		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
+		await this.eachRow(result, (row) => {
 			this.buffer += '<table:table-row>';
 			for (const [index, meta] of fieldsMeta.entries()) {
 				let value = row[index];
@@ -722,7 +726,7 @@ export class ExportOds extends ExportPlugin {
 				}
 			}
 			this.buffer += '</table:table-row>';
-		}
+		});
 		this.buffer += '</table:table>';
 		return true;
 	}
@@ -783,7 +787,7 @@ export class ExportOdt extends ExportPlugin {
 
 	async exportData(db: string, table: string, sqlQuery: string, aliases: ExportAliases): Promise<boolean> {
 		const [, tableAlias] = this.initAlias(aliases, db, table);
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, this.run.out.rowBatch);
 		const fieldsMeta = result.getFieldsMeta();
 		this.buffer += '<text:h text:outline-level="2" text:style-name="Heading_2" text:is-list-header="true">';
 		this.buffer += tableAlias === '' ? 'Dumping data for query result' : `Dumping data for table ${htmlspecialchars(tableAlias)}`;
@@ -791,7 +795,7 @@ export class ExportOdt extends ExportPlugin {
 		if (this.run.has('odt_columns')) {
 			this.buffer += `<table:table-row>${fieldsMeta.map(field => odtCell(htmlspecialchars(stripslashes(this.columnAlias(aliases, db, table, field.name))))).join('')}</table:table-row>`;
 		}
-		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
+		await this.eachRow(result, (row) => {
 			this.buffer += '<table:table-row>';
 			for (const [index, meta] of fieldsMeta.entries()) {
 				let value = row[index];
@@ -809,7 +813,7 @@ export class ExportOdt extends ExportPlugin {
 				}
 			}
 			this.buffer += '</table:table-row>';
-		}
+		});
 		this.buffer += '</table:table>';
 		return true;
 	}

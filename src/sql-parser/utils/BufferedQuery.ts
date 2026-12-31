@@ -8,6 +8,18 @@ export interface BufferedQueryOptions {
 	add_delimiter: boolean;
 }
 
+/** What can end each kind of string or comment. */
+const STATUS_ENDS: Record<number, RegExp> = {
+	17: /['\\]/g,
+	18: /["\\]/g,
+	20: /[`\\]/g,
+	33: /\n/g,
+	34: /\//g,
+	36: /\n/g,
+};
+
+/** What means something outside strings and comments, besides the delimiter. */
+const STATEMENT_ENDS = /['"`#\\/-]|d(?=elimiter)/gi;
 
 export class BufferedQuery {
 	static readonly STATUS_STRING = 16;
@@ -29,6 +41,8 @@ export class BufferedQuery {
 	// A function-level static in PHP; kept per instance so an aborted import cannot leak into the next request of the isolate.
 	private position = 0;
 
+	private statementEnds = STATEMENT_ENDS;
+
 	query = '';
 
 	options: BufferedQueryOptions;
@@ -38,8 +52,6 @@ export class BufferedQuery {
 	delimiterLen = 0;
 
 	status: number | null = null;
-
-	current = '';
 
 	constructor(query = '', options: Partial<BufferedQueryOptions> = {}) {
 		this.options = {
@@ -58,6 +70,13 @@ export class BufferedQuery {
 			return this.query[this.query.length + index] ?? '';
 		}
 		return this.query[index] ?? '';
+	}
+
+	/** The next position, up to $limit, whose character may change the status or end the statement. */
+	private skipPlainText(limit: number): number {
+		const pattern = STATUS_ENDS[this.status ?? 0] ?? this.statementEnds;
+		pattern.lastIndex = this.position;
+		return pattern.test(this.query) ? Math.min(pattern.lastIndex - 1, limit) : limit;
 	}
 
 	/** Handles a DELIMITER statement at $start; returns null when it is incomplete and more data is needed. */
@@ -86,8 +105,6 @@ export class BufferedQuery {
 			this.query = this.query.slice(i);
 			this.position = 0;
 
-			this.current = '';
-
 			return ret;
 		}
 
@@ -96,9 +113,19 @@ export class BufferedQuery {
 		return null;
 	}
 
+	/** The part of the statement read so far. */
+	get current(): string {
+		return this.query.slice(0, this.position);
+	}
+
 	setDelimiter(delimiter: string): void {
 		this.delimiter = delimiter;
 		this.delimiterLen = delimiter.length;
+		if (delimiter === '') {
+			this.statementEnds = STATEMENT_ENDS;
+		} else {
+			this.statementEnds = new RegExp(`${STATEMENT_ENDS.source}|${RegExp.escape(delimiter[0])}`, 'gi');
+		}
 	}
 
 	/**
@@ -106,7 +133,7 @@ export class BufferedQuery {
 	 * or false when the buffer is empty. With $end, the rest of the buffer is the last statement.
 	 */
 	extract(end = false): string | false {
-		if (phpEmpty(this.query)) {
+		if (this.query === '' || this.query === '0') {
 			return false;
 		}
 
@@ -115,12 +142,18 @@ export class BufferedQuery {
 		const loopLen = end ? len : len - 16;
 
 		for (; this.position < loopLen; ++this.position) {
+			this.position = this.skipPlainText(loopLen);
+			if (this.position === loopLen) {
+				break;
+			}
 			const i = this.position;
 			const character = this.at(i);
 
 			// A backslash escapes the next character, whatever it is.
 			if (((this.status ?? 0) & BufferedQuery.STATUS_COMMENT) === 0 && character === '\\') {
-				this.current += character + (i + 1 < len ? this.at(++this.position) : '');
+				if (i + 1 < len) {
+					++this.position;
+				}
 				continue;
 			}
 
@@ -128,21 +161,18 @@ export class BufferedQuery {
 				if (character === '\'') {
 					this.status = 0;
 				}
-				this.current += character;
 				continue;
 			}
 			if (this.status === BufferedQuery.STATUS_STRING_DOUBLE_QUOTES) {
 				if (character === '"') {
 					this.status = 0;
 				}
-				this.current += character;
 				continue;
 			}
 			if (this.status === BufferedQuery.STATUS_STRING_BACKTICK) {
 				if (character === '`') {
 					this.status = 0;
 				}
-				this.current += character;
 				continue;
 			}
 			if (this.status === BufferedQuery.STATUS_COMMENT_BASH || this.status === BufferedQuery.STATUS_COMMENT_SQL) {
@@ -150,53 +180,45 @@ export class BufferedQuery {
 				if (character === '\n') {
 					this.status = 0;
 				}
-				this.current += character;
 				continue;
 			}
 			if (this.status === BufferedQuery.STATUS_COMMENT_C) {
 				if (this.at(i - 1) === '*' && character === '/') {
 					this.status = 0;
 				}
-				this.current += character;
 				continue;
 			}
 
 			// Strings.
 			if (character === '\'') {
 				this.status = BufferedQuery.STATUS_STRING_SINGLE_QUOTES;
-				this.current += character;
 				continue;
 			}
 
 			if (character === '"') {
 				this.status = BufferedQuery.STATUS_STRING_DOUBLE_QUOTES;
-				this.current += character;
 				continue;
 			}
 
 			if (character === '`') {
 				this.status = BufferedQuery.STATUS_STRING_BACKTICK;
-				this.current += character;
 				continue;
 			}
 
 			// Comments.
 			if (character === '#') {
 				this.status = BufferedQuery.STATUS_COMMENT_BASH;
-				this.current += character;
 				continue;
 			}
 
 			if (i + 2 < len) {
 				if (character === '-' && this.at(i + 1) === '-' && Context.isWhitespace(this.at(i + 2))) {
 					this.status = BufferedQuery.STATUS_COMMENT_SQL;
-					this.current += character;
 					continue;
 				}
 
 				if (character === '/' && this.at(i + 1) === '*' && this.at(i + 2) !== '!') {
 					this.status = BufferedQuery.STATUS_COMMENT_C;
-					this.current += character;
 					continue;
 				}
 			}
@@ -221,12 +243,8 @@ export class BufferedQuery {
 				this.query = this.query.slice(i + this.delimiterLen);
 				this.position = 0;
 
-				this.current = '';
-
 				return phpTrim(ret);
 			}
-
-			this.current += character;
 		}
 
 		if (end && this.position === len) {
@@ -235,8 +253,6 @@ export class BufferedQuery {
 
 			this.query = '';
 			this.position = 0;
-
-			this.current = '';
 
 			return phpTrim(ret);
 		}

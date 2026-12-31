@@ -1,5 +1,13 @@
 // Port of Plugins\Import\ImportShp: one geometry column per shape; the image has no dBase extension, so no attribute columns.
+import {
+	type ImportPlugin,
+	type ImportRun,
+	WHOLE_FILE_LIMIT,
+	tooLarge,
+} from './engine.ts';
+import { collectBytes } from '../../../../lib/multipart.ts';
 import { GEOMETRY, type ImportTable, analyzeTable } from '../../../../lib/pma/export-import/import-analysis.ts';
+import { ImportFileError } from '../../../../lib/pma/export-import/import-errors.ts';
 import { zipContents, zipFileCount } from '../../../../lib/pma/export-import/import-file.ts';
 import {
 	type ShapeData,
@@ -11,8 +19,6 @@ import {
 	shapeName,
 } from '../../../../lib/pma/export-import/shapefile.ts';
 import { Message } from '../../../../lib/pma/message.ts';
-
-import type { ImportPlugin, ImportRun } from './engine.ts';
 
 const SHAPES: Record<number, (data: ShapeData) => string> = {
 	1: pointShape,
@@ -30,15 +36,22 @@ export class ImportShp implements ImportPlugin {
 		if (run.source === null) {
 			return;
 		}
-		let bytes = run.source.bytes;
-		if (run.options.compression === 'application/zip' && zipFileCount(run.source.raw) > 1) {
-			const entry = await zipContents(run.source.raw, { pattern: /^.*\.shp$/i, source: String.raw`/^.*\.shp$/i` });
-			if (entry.error !== '') {
+		let chunks = run.source.bytes;
+		if (run.source.archive !== null && zipFileCount(run.source.archive) > 1) {
+			try {
+				chunks = await zipContents(run.source.archive, { pattern: /^.*\.shp$/i, source: String.raw`/^.*\.shp$/i` });
+			} catch (error) {
+				if (!(error instanceof ImportFileError)) {
+					throw error;
+				}
 				run.message = Message.error(SHAPE_FILE_ERROR);
-				run.message.addParam(Message.rawError(entry.error));
+				run.message.addParam(Message.rawError(error.message));
 				return;
 			}
-			bytes = entry.data;
+		}
+		const { bytes } = await collectBytes(chunks, WHOLE_FILE_LIMIT);
+		if (bytes === null) {
+			throw tooLarge();
 		}
 		const shapes = readShapeFile(bytes);
 		if (shapes.lastError !== '') {

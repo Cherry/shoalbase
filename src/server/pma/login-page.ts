@@ -34,5 +34,10 @@ export const renderLoginPage = async (astro: APIContext, form: LoginFormState, r
 	if (!hasLangCookie) {
 		astro.cookies.set(LANG_COOKIE, 'en', { path: '/', httpOnly: true, sameSite: 'strict', secure: astro.url.protocol === 'https:', maxAge: LANG_COOKIE_MAX_AGE });
 	}
-	return new Response(body, { headers: pageHttpHeaders(defaultShellConfig, new Date()) });
+	const headers = new Headers(pageHttpHeaders(defaultShellConfig, new Date()));
+	if (form.retryAfterSeconds === undefined) {
+		return new Response(body, { headers });
+	}
+	headers.set('Retry-After', String(form.retryAfterSeconds));
+	return new Response(body, { status: 429, headers });
 };

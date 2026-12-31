@@ -62,6 +62,9 @@ export function normalizeBody(body: string) {
 		// Core::signSqlQuery() HMACs use a per-session secret, and query timings vary between runs.
 		.replaceAll(/((?:sql_signature|where_clause_signature|where_clause_sign)(?:=|%3D|" value="))[0-9a-f]{64}/g, '$1<signature>')
 		.replaceAll(/Query took \d+\.\d{4} seconds/g, 'Query took <time> seconds')
+		// The import page allows larger uploads than the official image does.
+		.replaceAll(/(name="MAX_FILE_SIZE" value=")(?:2097152|99614720)"/g, '$1<upload-limit>"')
+		.replaceAll(/\(Max: (?:2,048K|95M)iB\)/g, '(Max: <upload-limit>)')
 		// Without pmadb coordinates the designer places each table at rand() offsets.
 		.replaceAll(/(style="position:absolute; left:)\d+px; top:\d+px;/g, '$1<x>px; top:<y>px;');
 	// Display\Results numbers each result table with random_int(), reused in several ids.

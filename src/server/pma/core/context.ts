@@ -87,8 +87,9 @@ export function createPmaContext(input: PmaContextInput): PmaContext {
 	const { request, url, auth } = input;
 	const isHttps = url.protocol === 'https:';
 	const getCookie = (name: string): string | undefined => input.cookie?.(phpCookieName(name, isHttps));
-	const baseConfig = createConfig({ host: auth.host, ssl: auth.ssl, user: auth.user });
-	const config = structuredClone(baseConfig);
+	const server = { host: auth.host, ssl: auth.ssl, user: auth.user };
+	const baseConfig = createConfig(server);
+	const config = createConfig(server);
 	const session = input.session ?? new PmaSession();
 	const theme = loadPreferences(config, session, getCookie(themeCookieName(config.ThemePerServer, auth.serverIndex)), request.params.set_theme);
 	const { db, table } = currentDatabaseAndTable(request.params.db, request.params.table);

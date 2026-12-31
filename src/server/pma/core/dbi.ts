@@ -1,6 +1,8 @@
 // Port of PhpMyAdmin\DatabaseInterface over the request's mysql2 connection, with mysqli's view of results:
 // every value is a string or null, and binary-charset values are byte strings (one char per byte, decode with latin1).
+import { type DbiValue, decodeValue, toFieldMetadata } from './field-values.ts';
 import { getIndexesFromDbi } from './index.ts';
+import { RowStream, type StreamingConnection } from './row-stream.ts';
 import {
 	type DbiRow,
 	escapeMysqlLikeString,
@@ -20,17 +22,17 @@ import {
 	setNoBackslashEscapes,
 	usortComparison,
 } from '../../../lib/pma/dbi-sql.ts';
-import { FieldMetadata, MysqlType } from '../../../lib/pma/field-metadata.ts';
 import { phpCompareStrings, strnatcasecmp } from '../../../lib/pma/php-compare.ts';
 import { type UserPrivileges, analyseShowGrants, unrestrictedPrivileges } from '../../../lib/pma/user-privileges.ts';
 import { backquote } from '../../../lib/twig/sanitize.ts';
 import { Context } from '../../../sql-parser/index.ts';
 
 import type { PmaConfig } from '../../../lib/pma/config.ts';
+import type { FieldMetadata } from '../../../lib/pma/field-metadata.ts';
 import type { Connection, FieldPacket, ResultSetHeader } from 'mysql2/promise';
 
 export type { DbiRow } from '../../../lib/pma/dbi-sql.ts';
-export type DbiValue = string | null;
+export type { DbiValue } from './field-values.ts';
 
 export const FETCH_ASSOC = 'ASSOC';
 export const FETCH_NUM = 'NUM';
@@ -52,34 +54,20 @@ export class DbiQueryError extends Error {
 	}
 }
 
-const BINARY_CHARSET = 63;
 const SERVER_STATUS_NO_BACKSLASH_ESCAPES = 512;
 
-// JSON arrives with the binary charset but is UTF-8 text, which PHP treats as an ordinary string.
-function decodeValue(value: Buffer | null, field: FieldPacket): DbiValue {
-	if (value === null) {
-		return null;
-	}
-	// mysqlnd hands BIT columns of text-protocol results to PHP as decimal integer strings.
-	if (field.columnType === MysqlType.BIT) {
-		return BigInt(`0x${value.toString('hex') || '0'}`).toString();
-	}
-	if (field.characterSet === BINARY_CHARSET && field.columnType !== MysqlType.JSON) {
-		return value.toString('latin1');
-	}
-	return value.toString('utf8');
-}
+const READ_ONLY = /^\s*(?:SELECT|SHOW)\b/i;
+/** Lookups whose answer only another statement can change; status, processes and warnings are different every time. */
+const METADATA = /^(?:SHOW (?:FULL |SESSION )?(?:COLUMNS|INDEXES|TABLES|CREATE TABLE|VARIABLES)\b|SELECT @@\w+;?$|(?!.*PROCESSLIST).*INFORMATION_SCHEMA)/is;
+const ACCOUNT_CHANGE = /^\s*(?:GRANT|REVOKE|FLUSH|SET\s+(?:DEFAULT\s+)?ROLE|(?:CREATE|ALTER|DROP|RENAME)\s+(?:USER|ROLE))\b/i;
+// Keeps a long export, which asks about every table once, from holding on to all of the answers.
+const MAX_ANSWERS = 100;
+/** How long the session remembers what an account may do, so a grant made elsewhere shows up within a minute. */
+const ACCOUNT_FACTS_MS = 60000;
 
-function toFieldMetadata(field: FieldPacket): FieldMetadata {
-	return new FieldMetadata(field.columnType ?? 0, field.flags as number, {
-		name: field.name,
-		orgname: field.orgName,
-		table: field.table,
-		orgtable: field.orgTable,
-		charsetnr: field.characterSet ?? -1,
-		decimals: field.decimals,
-		length: field.columnLength ?? 0,
-	});
+interface AccountFacts {
+	until: number;
+	facts: Record<string, unknown>;
 }
 
 /** Port of Dbal\MysqliResult: a buffered result with a read cursor. */
@@ -222,10 +210,12 @@ export class DatabaseInterface {
 	private versionComment = '';
 	private mariaDb = false;
 	private percona = false;
-	private lowerCaseTableNames: string | undefined;
-	private currentUser: string | undefined;
-	private currentRoles: string[] | undefined;
+	private lowerCaseTableNames = '';
 	private readonly memo = new Map<string, Promise<unknown>>();
+	/** Metadata this request already asked for: pages look up the same table, view and variables several times. */
+	private readonly answers = new Map<string, Promise<QueryOutcome | false>>();
+	/** MariaDB keeps a failed statement's warning until a lookup is really sent, and would show it after the user's next query. */
+	private hasStaleWarning = false;
 	private readonly tableCache = new Map<string, Map<string, DbiRow>>();
 	/** $GLOBALS['collation_connection'] after postConnect(). */
 	collationConnection = '';
@@ -243,12 +233,16 @@ export class DatabaseInterface {
 
 	/** DatabaseInterface::postConnect(): version detection, connection charset, message locale and SQL parser context. */
 	private async postConnect(): Promise<void> {
-		const version = parseServerVersion(await this.fetchSingleRow('SELECT @@version, @@version_comment'));
+		const row = await this.fetchSingleRow('SELECT @@version, @@version_comment, @@lower_case_table_names');
+		const version = parseServerVersion(row);
 		this.versionString = version.versionString;
 		this.versionInt = version.versionInt;
 		this.versionComment = version.versionComment;
 		this.mariaDb = version.isMariaDb;
 		this.percona = version.isPercona;
+		// Upstream's `?: ''` also turns '0' into '', so Util::getCollateForIS() adds no COLLATE on case-sensitive servers.
+		const lowerCaseNames = row?.['@@lower_case_table_names'] ?? '';
+		this.lowerCaseTableNames = lowerCaseNames === '0' ? '' : lowerCaseNames;
 		let charset = 'utf8';
 		let collation = 'utf8_general_ci';
 		if (this.versionInt > 50503) {
@@ -257,18 +251,30 @@ export class DatabaseInterface {
 		}
 		this.collationConnection = collation;
 		this.charsetConnection = charset;
-		await this.query(`SET NAMES '${charset}' COLLATE '${collation}';`);
-		await this.tryQuery(`SET lc_messages = '${this.options.mysqlLocale ?? 'en_US'}';`);
+		// Config::loadUserPreferences() ends with setConnectionCollation() right after the link is up.
+		const preferred = this.supportedCollation(this.options.config.DefaultConnectionCollation || collation);
+		const names = `NAMES '${charset}' COLLATE '${collation}'`;
+		const locale = `lc_messages = '${this.options.mysqlLocale ?? 'en_US'}'`;
+		// One round trip instead of three; a value the server refuses cancels all of them, so then each is sent alone as upstream does.
+		if (await this.tryQuery(`SET ${names}, ${locale}, collation_connection = '${escapeString(preferred)}';`) === false) {
+			await this.query(`SET ${names};`);
+			await this.tryQuery(`SET ${locale};`);
+			await this.setCollation(preferred);
+		} else {
+			this.collationConnection = preferred;
+		}
 		const timeZone = this.options.config.Server.SessionTimeZone;
 		if (timeZone !== '') {
 			await this.tryQuery(`SET ${backquote('time_zone')} = '${escapeString(timeZone)}'`);
 		}
 		Context.loadClosest(`${this.mariaDb ? 'MariaDb' : 'MySql'}${this.versionInt}`);
-		// Config::loadUserPreferences() ends with setConnectionCollation() right after the link is up.
-		const preferred = this.options.config.DefaultConnectionCollation;
-		if (preferred !== '' && preferred !== this.collationConnection) {
-			await this.setCollation(preferred);
+	}
+
+	private supportedCollation(collation: string): string {
+		if (this.charsetConnection === 'utf8' && collation.startsWith('utf8mb4_')) {
+			return `utf8_${collation.slice(8)}`;
 		}
+		return collation;
 	}
 
 	private async link(): Promise<Connection> {
@@ -304,20 +310,63 @@ export class DatabaseInterface {
 		return fields;
 	}
 
+	/** Keeps the error of a failed statement for getError(); anything else, such as a lost connection, is thrown. */
+	private sqlFailure(error: unknown): false {
+		const sqlError = mysqlError(error);
+		if (sqlError === null) {
+			throw error;
+		}
+		this.lastError = sqlError;
+		this.hasStaleWarning = true;
+		return false;
+	}
+
+	/** Drops what a statement may have changed; called right before it is sent, so earlier answers stay in connection order. */
+	private noteStatement(sql: string): void {
+		if (READ_ONLY.test(sql)) {
+			return;
+		}
+		this.answers.clear();
+		if (ACCOUNT_CHANGE.test(sql)) {
+			this.options.sessionCache?.set('account', undefined);
+		}
+	}
+
 	private async run(sql: string): Promise<QueryOutcome | false> {
 		const connection = await this.link();
+		this.noteStatement(sql);
 		try {
 			const [result, fields] = await connection.query({ sql, rowsAsArray: true, typeCast: false });
 			this.lastError = null;
 			return this.outcome(result, fields);
 		} catch (error) {
-			const sqlError = mysqlError(error);
-			if (sqlError === null) {
-				throw error;
-			}
-			this.lastError = sqlError;
+			return this.sqlFailure(error);
+		}
+	}
+
+	/** tryQuery() for the fetch helpers, which sends a metadata lookup only once until another statement may have changed the answer. */
+	private async lookUp(sql: string): Promise<DbiResult | false> {
+		if (!METADATA.test(sql)) {
+			return this.tryQuery(sql, false);
+		}
+		await this.link();
+		if (this.hasStaleWarning || this.answers.size >= MAX_ANSWERS) {
+			this.answers.clear();
+			this.hasStaleWarning = false;
+		}
+		let answer = this.answers.get(sql);
+		if (answer === undefined) {
+			answer = this.run(sql);
+			this.answers.set(sql, answer);
+		}
+		const outcome = await answer;
+		if (outcome === false) {
+			this.answers.delete(sql);
 			return false;
 		}
+		this.lastError = null;
+		this.lastWarningCount = outcome.warningCount;
+		return new DbiResult(outcome.rows, outcome.fields);
 	}
 
 	private outcome(result: unknown, fields: unknown): QueryOutcome {
@@ -389,6 +438,29 @@ export class DatabaseInterface {
 			this.memo.set(key, pending);
 		}
 		return pending;
+	}
+
+	private accountFacts(): AccountFacts {
+		const stored = this.options.sessionCache?.get('account') as AccountFacts | undefined;
+		if (stored !== undefined && stored.until > Date.now()) {
+			return stored;
+		}
+		return { until: Date.now() + ACCOUNT_FACTS_MS, facts: {} };
+	}
+
+	/** remember() that also lasts for a while in the session, as upstream's SessionCache does for facts about the account. */
+	private rememberAccount<T>(key: string, compute: () => Promise<T>): Promise<T> {
+		return this.remember(key, async () => {
+			const { facts } = this.accountFacts();
+			if (Object.hasOwn(facts, key)) {
+				return facts[key] as T;
+			}
+			const value = await compute();
+			// Read again, because computing one fact can store others.
+			const current = this.accountFacts();
+			this.options.sessionCache?.set('account', { ...current, facts: { ...current.facts, [key]: value } });
+			return value;
+		});
 	}
 
 	private async hasPrivilegeRow(buildQuery: (user: string, host: string, collation: string) => string): Promise<boolean> {
@@ -464,10 +536,7 @@ export class DatabaseInterface {
 
 	/** DatabaseInterface::setCollation(); a failure keeps the previous collation, where upstream also raises a warning. */
 	async setCollation(collation: string): Promise<void> {
-		let applied = collation;
-		if (this.charsetConnection === 'utf8' && applied.startsWith('utf8mb4_')) {
-			applied = `utf8_${applied.slice(8)}`;
-		}
+		const applied = this.supportedCollation(collation);
 		const result = await this.tryQuery(`SET collation_connection = '${escapeString(applied)}';`);
 		if (result !== false) {
 			this.collationConnection = applied;
@@ -509,9 +578,43 @@ export class DatabaseInterface {
 		return result;
 	}
 
+	/** tryQuery() for results too big to hold in memory: rows arrive in batches of about `batchSize` bytes. */
+	async tryStream(sql: string, batchSize: number): Promise<RowStream | false> {
+		// The promise wrapper buffers whole results, so this uses the connection it wraps, which its typings leave out.
+		const { connection } = await this.link() as Connection & { connection: StreamingConnection; };
+		this.noteStatement(sql);
+		const describeError = (error: Error): Error => {
+			const sqlError = mysqlError(error);
+			if (sqlError === null) {
+				return error;
+			}
+			this.lastError = sqlError;
+			return new DbiQueryError(sqlError, this.getError(), sql);
+		};
+		this.lastError = null;
+		try {
+			return await RowStream.open(connection, sql, batchSize, describeError);
+		} catch (error) {
+			if (error instanceof DbiQueryError) {
+				return false;
+			}
+			throw error;
+		}
+	}
+
+	/** query() for results too big to hold in memory. */
+	async stream(sql: string, batchSize: number): Promise<RowStream> {
+		const result = await this.tryStream(sql, batchSize);
+		if (result === false) {
+			throw new DbiQueryError(this.lastError as DbiError, this.getError(), sql);
+		}
+		return result;
+	}
+
 	/** Every result set of one statement, such as a CALL, as tryMultiQuery()/storeResult()/nextResult() walk them; false on error. */
 	async tryQueryResultSets(sql: string): Promise<DbiResult[] | false> {
 		const connection = await this.link();
+		this.noteStatement(sql);
 		try {
 			const [result, fields] = await connection.query({ sql, rowsAsArray: true, typeCast: false });
 			this.lastError = null;
@@ -524,12 +627,7 @@ export class DatabaseInterface {
 			const outcome = this.outcome(result, fields);
 			return [new DbiResult(outcome.rows, outcome.fields)];
 		} catch (error) {
-			const sqlError = mysqlError(error);
-			if (sqlError === null) {
-				throw error;
-			}
-			this.lastError = sqlError;
-			return false;
+			return this.sqlFailure(error);
 		}
 	}
 
@@ -563,7 +661,7 @@ export class DatabaseInterface {
 
 	/** DatabaseInterface::fetchValue(). */
 	async fetchValue(sql: string, field: number | string = 0): Promise<DbiValue | false> {
-		const result = await this.tryQuery(sql, false);
+		const result = await this.lookUp(sql);
 		if (result === false) {
 			return false;
 		}
@@ -574,7 +672,7 @@ export class DatabaseInterface {
 	async fetchSingleRow(sql: string, type?: typeof FETCH_ASSOC): Promise<DbiRow | null>;
 	async fetchSingleRow(sql: string, type: typeof FETCH_NUM): Promise<DbiValue[] | null>;
 	async fetchSingleRow(sql: string, type: typeof FETCH_ASSOC | typeof FETCH_NUM = FETCH_ASSOC): Promise<DbiRow | DbiValue[] | null> {
-		const result = await this.tryQuery(sql, false);
+		const result = await this.lookUp(sql);
 		if (result === false) {
 			return null;
 		}
@@ -590,7 +688,7 @@ export class DatabaseInterface {
 	async fetchResult<T = DbiRow>(sql: string, key: [string, string], value?: string | number | null): Promise<Map<string, Map<string, T>>>;
 	async fetchResult<T = DbiRow>(sql: string, key: (string | number | null)[], value?: string | number | null): Promise<FetchResultTree<T>>;
 	async fetchResult(sql: string, key: string | number | (string | number | null)[] | null = null, value: string | number | null = null): Promise<unknown> {
-		const result = await this.tryQuery(sql, false);
+		const result = await this.lookUp(sql);
 		if (key === null || key === undefined) {
 			return this.fetchList(result, value);
 		}
@@ -663,13 +761,9 @@ export class DatabaseInterface {
 		return this.percona;
 	}
 
-	/** SELECT @@lower_case_table_names, as a string ('' when unknown). */
+	/** @@lower_case_table_names, as a string ('' when it is 0 or unknown). */
 	async getLowerCaseNames(): Promise<string> {
-		if (this.lowerCaseTableNames === undefined) {
-			const value = await this.fetchValue('SELECT @@lower_case_table_names');
-			// Upstream's `?: ''` also turns '0' into '', so Util::getCollateForIS() adds no COLLATE on case-sensitive servers.
-			this.lowerCaseTableNames = value && String(value) !== '0' ? String(value) : '';
-		}
+		await this.connect();
 		return this.lowerCaseTableNames;
 	}
 
@@ -689,14 +783,7 @@ export class DatabaseInterface {
 
 	/** DatabaseInterface::getCurrentUser(), e.g. "customer@%"; "@" when unknown. */
 	async getCurrentUser(): Promise<string> {
-		if (this.currentUser === undefined) {
-			const user = await this.fetchValue('SELECT CURRENT_USER();');
-			if (user === false || user === null) {
-				return '@';
-			}
-			this.currentUser = user;
-		}
-		return this.currentUser;
+		return this.rememberAccount('mysql_cur_user', async () => (await this.fetchValue('SELECT CURRENT_USER();')) || '@');
 	}
 
 	/** DatabaseInterface::getCurrentUserAndHost(): explode('@', CURRENT_USER()). */
@@ -710,14 +797,13 @@ export class DatabaseInterface {
 		if ((this.mariaDb && this.versionInt < 100500) || this.versionInt < 80000) {
 			return [];
 		}
-		if (this.currentRoles === undefined) {
+		return this.rememberAccount('mysql_cur_role', async () => {
 			const role = await this.fetchValue('SELECT CURRENT_ROLE();');
 			if (typeof role !== 'string' || role === 'NONE') {
 				return [];
 			}
-			this.currentRoles = role.replaceAll('`', '').split(',').map(item => item.trim());
-		}
-		return this.currentRoles;
+			return role.replaceAll('`', '').split(',').map(item => item.trim());
+		});
 	}
 
 	async getCurrentRolesAndHost(): Promise<string[][]> {
@@ -727,7 +813,7 @@ export class DatabaseInterface {
 
 	/** DatabaseInterface::isSuperUser(): whether mysql.user is readable. */
 	async isSuperUser(): Promise<boolean> {
-		return this.remember('is_superuser', async () => {
+		return this.rememberAccount('is_superuser', async () => {
 			const result = await this.tryQuery('SELECT 1 FROM mysql.user LIMIT 1');
 			return result !== false && result.numRows() > 0;
 		});
@@ -735,12 +821,20 @@ export class DatabaseInterface {
 
 	/** DatabaseInterface::isGrantUser(). */
 	async isGrantUser(): Promise<boolean> {
-		return this.remember('is_grantuser', () => this.hasPrivilegeRow(getInformationSchemaDataForGranteeRequest));
+		return this.rememberAccount('is_grantuser', () => this.hasPrivilegeRow(getInformationSchemaDataForGranteeRequest));
 	}
 
 	/** DatabaseInterface::isCreateUser(). */
 	async isCreateUser(): Promise<boolean> {
-		return this.remember('is_createuser', () => this.hasPrivilegeRow(getInformationSchemaDataForCreateRequest));
+		return this.rememberAccount('is_createuser', () => this.hasPrivilegeRow(getInformationSchemaDataForCreateRequest));
+	}
+
+	/** Menu::getServerTabs()'s SessionCache entry 'binary_logs', reduced to whether there are any. */
+	async hasBinaryLogs(): Promise<boolean> {
+		return this.rememberAccount('binary_logs', async () => {
+			const logs = await this.fetchResult('SHOW BINARY LOGS', 'Log_name');
+			return logs.size > 0;
+		});
 	}
 
 	/** CheckUserPrivileges::getPrivileges(); note its USE probes change the connection's default database, as upstream. */

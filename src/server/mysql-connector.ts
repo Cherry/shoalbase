@@ -63,9 +63,11 @@ class WorkerSocketStream extends Duplex {
 	private plaintextBuffer = new Uint8Array(0);
 	private greeting: ServerGreeting | null = null;
 	private authScreen: AuthScreen | undefined;
+	private wantsData: (() => void) | undefined;
 
 	constructor(private readonly settings: ConnectionSettings) {
-		super();
+		// When the server hangs up this closes the stream, which is what tells mysql2 to fail the running query.
+		super({ allowHalfOpen: false });
 		this.awaitingTls = settings.ssl;
 		this.socket = connect({ hostname: settings.host, port: settings.port }, { secureTransport: 'off', allowHalfOpen: false });
 		this.reader = this.socket.readable.getReader();
@@ -82,6 +84,20 @@ class WorkerSocketStream extends Duplex {
 		});
 	}
 
+	/** Passes data on, waiting while mysql2 has paused, so a big result stays on the server instead of filling the Worker's memory. */
+	private async deliver(data: Bytes): Promise<void> {
+		if (!this.push(Buffer.from(data)) && !this.destroyed) {
+			await new Promise<void>((resolve) => {
+				this.wantsData = resolve;
+			});
+		}
+	}
+
+	private releaseReader(): void {
+		this.wantsData?.();
+		this.wantsData = undefined;
+	}
+
 	private async pumpPlaintext(): Promise<void> {
 		for (;;) {
 			const { done, value } = await this.reader.read();
@@ -92,7 +108,7 @@ class WorkerSocketStream extends Duplex {
 			if (this.awaitingTls && !this.greeting) {
 				this.captureGreeting(value);
 			}
-			this.push(Buffer.from(value));
+			await this.deliver(value);
 			if (!this.awaitingTls) {
 				continue;
 			}
@@ -128,7 +144,7 @@ class WorkerSocketStream extends Duplex {
 			if (this.authScreen) {
 				await this.screenAuthentication(this.authScreen, data);
 			} else {
-				this.push(Buffer.from(data));
+				await this.deliver(data);
 			}
 		}
 	}
@@ -177,7 +193,7 @@ class WorkerSocketStream extends Duplex {
 	}
 
 	override _read(): void {
-		// Data is pushed by the read loops as it arrives.
+		this.releaseReader();
 	}
 
 	override _write(chunk: Uint8Array, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
@@ -192,6 +208,7 @@ class WorkerSocketStream extends Duplex {
 	}
 
 	override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+		this.releaseReader();
 		const closing = this.tls ? this.tls.close() : Promise.resolve();
 		closing
 			.then(() => this.socket.close())

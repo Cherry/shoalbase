@@ -29,6 +29,20 @@ export interface TemplateStateInput extends Partial<Omit<TemplateState, 'url'>> 
 	url?: Partial<UrlState>;
 }
 
+const CONFIG_DEFAULTS = {
+	ActionLinksMode: 'both',
+	TabsMode: 'both',
+	ShowHint: true,
+};
+
+/** A page's own $cfg already has these keys, and copying its hundreds of entries for every template is slow. */
+function withConfigDefaults(config: Record<string, unknown> = {}): Record<string, unknown> {
+	if (Object.keys(CONFIG_DEFAULTS).every(key => Object.hasOwn(config, key))) {
+		return config;
+	}
+	return { ...CONFIG_DEFAULTS, ...config };
+}
+
 export function createTemplateState(input: TemplateStateInput = {}): TemplateState {
 	return {
 		hasLocalDocs: true,
@@ -37,12 +51,7 @@ export function createTemplateState(input: TemplateStateInput = {}): TemplateSta
 		themeImgPath: './themes/pmahomme/img/',
 		themeImages: new Set(),
 		...input,
-		config: {
-			ActionLinksMode: 'both',
-			TabsMode: 'both',
-			ShowHint: true,
-			...input.config,
-		},
+		config: withConfigDefaults(input.config),
 		url: {
 			server: 1,
 			serverDefault: 1,

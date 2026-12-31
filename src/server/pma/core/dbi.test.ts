@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import {
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 
-import { DatabaseInterface, DbiQueryError } from './dbi.ts';
+import { DatabaseInterface, type DatabaseInterfaceOptions, DbiQueryError } from './dbi.ts';
 import { createConfig } from '../../../lib/pma/config.ts';
 import { withLinkState } from '../../../lib/pma/dbi-sql.ts';
 import { MysqlType } from '../../../lib/pma/field-metadata.ts';
@@ -41,16 +46,23 @@ function fakeConnection(answers: Record<string, Answer>): { connection: Connecti
 }
 
 const versionAnswer: Answer = { fields: [field('@@version'), field('@@version_comment')], rows: [['8.4.13', 'MySQL Community Server - GPL']] };
+const VERSION = 'SELECT @@version, @@version_comment, @@lower_case_table_names';
 
-function createDbi(answers: Record<string, Answer> = {}) {
-	const fake = fakeConnection({ 'SELECT @@version, @@version_comment': versionAnswer, ...answers });
+function createDbi(answers: Record<string, Answer> = {}, sessionCache?: DatabaseInterfaceOptions['sessionCache']) {
+	const fake = fakeConnection({ [VERSION]: versionAnswer, ...answers });
 	const dbi = new DatabaseInterface({
 		connect: async () => fake.connection,
 		config: createConfig({ host: 'db', user: 'customer' }),
 		routeUrl: route => `index.php?route=${route}`,
+		sessionCache,
 	});
 	return { dbi, sent: fake.sent };
 }
+
+const NAMES = 'SET NAMES \'utf8mb4\' COLLATE \'utf8mb4_general_ci\'';
+const LOCALE = 'lc_messages = \'en_US\'';
+const COLLATION = 'collation_connection = \'utf8mb4_unicode_ci\'';
+const SETUP = `${NAMES}, ${LOCALE}, ${COLLATION};`;
 
 describe('DatabaseInterface', () => {
 	it('runs postConnect() like upstream on first use, once', async () => {
@@ -58,11 +70,8 @@ describe('DatabaseInterface', () => {
 		expect(dbi.isConnected()).toBe(false);
 		await Promise.all([dbi.fetchValue('SELECT 1'), dbi.connect()]);
 		expect(sent).toEqual([
-			'SELECT @@version, @@version_comment',
-			'SET NAMES \'utf8mb4\' COLLATE \'utf8mb4_general_ci\';',
-			'SET lc_messages = \'en_US\';',
-			// Config::setConnectionCollation() applies DefaultConnectionCollation once the link is up.
-			'SET collation_connection = \'utf8mb4_unicode_ci\';',
+			VERSION,
+			SETUP,
 			'SELECT 1',
 		]);
 		expect(dbi.isConnected()).toBe(true);
@@ -71,13 +80,82 @@ describe('DatabaseInterface', () => {
 		expect(dbi.collationConnection).toBe('utf8mb4_unicode_ci');
 	});
 
-	it('escapes for the sql_mode the server reports, also after it changes', async () => {
-		const noBackslashEscapes = { affectedRows: 0, serverStatus: 2 | 512 };
-		const { dbi } = createDbi({
-			'SET NAMES \'utf8mb4\' COLLATE \'utf8mb4_general_ci\';': noBackslashEscapes,
-			'SET lc_messages = \'en_US\';': noBackslashEscapes,
-			'SET collation_connection = \'utf8mb4_unicode_ci\';': noBackslashEscapes,
+	it('still sets the charset when the server refuses the preferred collation', async () => {
+		const { dbi, sent } = createDbi({
+			[SETUP]: { errno: 1273, message: 'Unknown collation' },
+			[`SET ${COLLATION};`]: { errno: 1273, message: 'Unknown collation' },
 		});
+		await dbi.connect();
+		expect(sent).toEqual([VERSION, SETUP, `${NAMES};`, `SET ${LOCALE};`, `SET ${COLLATION};`]);
+		expect(dbi.collationConnection).toBe('utf8mb4_general_ci');
+	});
+
+	it('asks for the same metadata once, until a statement may have changed it', async () => {
+		const columns = 'SHOW COLUMNS FROM `t`';
+		const { dbi, sent } = createDbi({ [columns]: { fields: [field('Field')], rows: [['id']] } });
+		const asked = () => sent.filter(sql => sql === columns).length;
+		const [first, second] = await Promise.all([dbi.fetchResult(columns), dbi.fetchResult(columns)]);
+		expect(second).toEqual(first);
+		await dbi.query('SELECT 1');
+		expect(await dbi.fetchValue(columns)).toBe('id');
+		expect(asked()).toBe(1);
+		// Sent together, the lookup must still see the change that goes out before it.
+		await Promise.all([dbi.query('ALTER TABLE `t` DROP `id`'), dbi.fetchResult(columns)]);
+		expect(asked()).toBe(2);
+	});
+
+	it('sends lookups that change by themselves every time, and failed ones again', async () => {
+		const denied = 'SHOW TABLES FROM `secret`';
+		const statements = ['SELECT * FROM information_schema.PROCESSLIST', 'SHOW GLOBAL STATUS', 'SELECT COUNT(*) FROM t', denied];
+		const { dbi, sent } = createDbi({ [denied]: { errno: 1044, message: 'Access denied' } });
+		await dbi.connect();
+		sent.length = 0;
+		for (const sql of [...statements, ...statements]) {
+			await dbi.fetchResult(sql);
+		}
+		expect(sent).toEqual([...statements, ...statements]);
+		expect(dbi.getError()).toContain('Access denied');
+	});
+
+	it('asks again after a failed statement, whose warning MariaDB would otherwise report for the next query', async () => {
+		const lookup = 'SHOW SESSION VARIABLES LIKE \'FOREIGN_KEY_CHECKS\'';
+		const denied = 'SELECT 1 FROM mysql.user LIMIT 1';
+		const { dbi, sent } = createDbi({ [denied]: { errno: 1142, message: 'SELECT command denied' } });
+		await dbi.connect();
+		sent.length = 0;
+		await dbi.fetchValue(lookup);
+		await dbi.isSuperUser();
+		await dbi.fetchValue(lookup);
+		await dbi.fetchValue(lookup);
+		expect(sent).toEqual([lookup, denied, lookup]);
+	});
+
+	it('keeps account facts in the session for a minute, or until the account changes', async () => {
+		vi.useFakeTimers();
+		try {
+			const superUser = 'SELECT 1 FROM mysql.user LIMIT 1';
+			const store = new Map<string, unknown>();
+			// Every request has its own connection, but they share the session.
+			const ask = async (before?: string): Promise<boolean> => {
+				const { dbi, sent } = createDbi({ [superUser]: { fields: [field('1')], rows: [['1']] } }, store);
+				if (before !== undefined) {
+					await dbi.query(before);
+				}
+				expect(await dbi.isSuperUser()).toBe(true);
+				return sent.includes(superUser);
+			};
+			expect(await ask()).toBe(true);
+			expect(await ask()).toBe(false);
+			expect(await ask('REVOKE SELECT ON *.* FROM `a`')).toBe(true);
+			vi.advanceTimersByTime(61000);
+			expect(await ask()).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('escapes for the sql_mode the server reports, also after it changes', async () => {
+		const { dbi } = createDbi({ [SETUP]: { affectedRows: 0, serverStatus: 2 | 512 } });
 		await withLinkState(async () => {
 			await dbi.connect();
 			expect(dbi.escapeString('O\'Brien')).toBe('O\'\'Brien');

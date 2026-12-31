@@ -17,6 +17,10 @@ export const env: Env = {
 		const module = await import('../../src/server/session-object.ts');
 		return module.PmaSessionObject;
 	}, () => env),
+	LOGIN_LIMITS: memoryNamespace(async () => {
+		const module = await import('../../src/server/login-limiter.ts');
+		return module.LoginLimiter;
+	}, () => env),
 };
 
 const pending: Promise<unknown>[] = [];

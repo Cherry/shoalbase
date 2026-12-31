@@ -1,3 +1,5 @@
+import { env } from 'cloudflare:workers';
+
 import type { SessionAccess } from '~/lib/session-access';
 
 import {
@@ -6,6 +8,7 @@ import {
 	connectionErrorMessage,
 	loginFailureMessage,
 } from '~/lib/auth';
+import { loginLimitKey, loginLimitMessage } from '~/lib/login-limit';
 import { type ServerConfig, selectServer, serverByIndex } from '~/lib/servers';
 import { configuredServers } from '~/server/auth-runtime';
 import { connectFromWorker } from '~/server/mysql-connector';
@@ -20,6 +23,8 @@ export interface LoginFormState {
 	alertMessage: string;
 	/** The raw driver error phpMyAdmin shows in #pma_errors. */
 	driverError: string;
+	/** Set when the client has to wait before the next attempt. */
+	retryAfterSeconds?: number;
 }
 
 export type LoginAttempt = { status: 'signed-in'; server: number; } | { status: 'failed'; form: LoginFormState; };
@@ -55,8 +60,11 @@ export const failedConnectionForm = (selectedServer: number, defaultUser: string
 	};
 };
 
+/** The SQL state of a refused username or password. */
+const ACCESS_DENIED = '28000';
+
 /** Verifies credentials by connecting, then starts a new session and sets the login cookies. */
-export const attemptLogin = async (cookies: PhpCookies, form: { username: string; password: string; server: unknown; access: SessionAccess; }): Promise<LoginAttempt> => {
+export const attemptLogin = async (cookies: PhpCookies, form: { username: string; password: string; server: unknown; access: SessionAccess; clientAddress: string | null; }): Promise<LoginAttempt> => {
 	const servers = configuredServers();
 	const server = serverByIndex(servers, form.server);
 	const selectedServer = server ? Number(form.server) : 1;
@@ -72,12 +80,22 @@ export const attemptLogin = async (cookies: PhpCookies, form: { username: string
 	if (form.password === '') {
 		return failed(loginFailureMessage('empty-denied'));
 	}
+	const limiter = env.LOGIN_LIMITS.getByName(loginLimitKey(form.clientAddress));
+	const wait = await limiter.begin();
+	if (wait > 0) {
+		return { status: 'failed', form: { servers, selectedServer, defaultUser: form.username, alertMessage: loginLimitMessage(wait), driverError: '', retryAfterSeconds: wait } };
+	}
 	try {
 		const connection = await connectFromWorker({ host: server.host, port: server.port, user: form.username, password: form.password, ssl: server.ssl, pin: server.pin });
 		await connection.end();
 	} catch (error) {
+		// A server that is unreachable or out of connections says nothing about the password, so it must not lock its users out.
+		if ((error as { sqlState?: string; }).sqlState !== ACCESS_DENIED) {
+			await limiter.forgive();
+		}
 		return failed(CANNOT_LOG_IN_MESSAGE, connectionErrorMessage(error));
 	}
+	await limiter.forgive();
 	await createLoginSession(cookies, selectedServer, form.username, form.password, form.access);
 	return { status: 'signed-in', server: selectedServer };
 };

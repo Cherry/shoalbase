@@ -12,6 +12,7 @@ import {
 
 import { rsaCertificate, rsaKey } from '~/lib/tls/test-fixtures';
 import { connectFromWorker } from '~/server/mysql-connector';
+import { RowStream, type StreamingConnection } from '~/server/pma/core/row-stream';
 
 const PASSWORD = 'plaintext-password';
 const SCRAMBLE = Buffer.from('abcdefghijklmnopqrst');
@@ -119,5 +120,51 @@ describe('connectFromWorker without TLS', () => {
 		await expect(connectFromWorker({ host: '127.0.0.1', port, user: 'customer', password: PASSWORD, ssl: false })).rejects.toThrow('Access denied');
 		expect(received[1]).toEqual(packet(3, Buffer.from([2])));
 		expect(Buffer.concat(received).includes(PASSWORD)).toBe(false);
+	});
+});
+
+describe('a query on an open connection', () => {
+	/** A server that accepts any login and answers the first query with `answer`. */
+	async function connectTo(answer: (socket: net.Socket) => void) {
+		server = net.createServer((socket) => {
+			let packets = 0;
+			socket.on('error', () => {});
+			socket.write(greeting('mysql_native_password', '8.4.13', CAPABILITIES));
+			socket.on('data', () => {
+				packets++;
+				if (packets === 1) {
+					socket.write(packet(2, OK));
+				} else {
+					answer(socket);
+				}
+			});
+		});
+		server.listen(0, '127.0.0.1');
+		await once(server, 'listening');
+		const { port } = server.address() as net.AddressInfo;
+		return connectFromWorker({ host: '127.0.0.1', port, user: 'customer', password: PASSWORD, ssl: false });
+	}
+
+	it('fails when the server hangs up, instead of waiting forever', async () => {
+		const connection = await connectTo(socket => socket.end());
+		await expect(connection.query('SELECT SLEEP(10)')).rejects.toThrow('Connection lost');
+	});
+
+	it('leaves the rows of a paused result with the server', async () => {
+		const text = (value: string) => Buffer.concat([Buffer.from([value.length]), Buffer.from(value)]);
+		const column = Buffer.concat([...['def', '', 't', 't', 'c', 'c'].map(value => text(value)), Buffer.from([12, 45, 0, 200, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0])]);
+		const row = text('x'.repeat(200));
+		const connection = await connectTo((socket) => {
+			socket.write(Buffer.concat([packet(1, Buffer.from([1])), packet(2, column), packet(3, Buffer.from([0xFE, 0, 0, 2, 0]))]));
+			socket.write(Buffer.concat(Array.from({ length: 50000 }, (_, index) => packet((index + 4) % 256, row))));
+		});
+		const { connection: raw } = connection as typeof connection & { connection: StreamingConnection; };
+		const result = await RowStream.open(raw, 'SELECT c FROM t', 1000, error => error);
+		await new Promise((resolve) => {
+			setTimeout(resolve, 200);
+		});
+		expect(raw.stream.readableLength).toBeLessThan(1_000_000);
+		expect(await result.nextRows()).toHaveLength(5);
+		result.close();
 	});
 });

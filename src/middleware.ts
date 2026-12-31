@@ -3,10 +3,11 @@ import { waitUntil } from 'cloudflare:workers';
 
 import { entryPoint } from '~/lib/auth';
 import { createRequestConnection } from '~/lib/connection';
+import { BodyTooLargeError, BrokenBodyError } from '~/lib/multipart';
 import { serverKey } from '~/lib/servers';
-import { withShoalbaseMark } from '~/server/branding';
+import { withShoalbaseExtras } from '~/server/branding';
 import { connectFromWorker } from '~/server/mysql-connector';
-import { requestParams } from '~/server/request-form';
+import { requestForm, requestParams } from '~/server/request-form';
 import { beginSession, requestCookies } from '~/server/session-runtime';
 
 // Apache's own 404 page with ServerSignature off, since the docroot has nothing but phpMyAdmin's PHP scripts and static files.
@@ -41,13 +42,24 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	}
 
 	const { locals } = context;
+	try {
+		await requestForm(context.request, locals);
+	} catch (error) {
+		if (error instanceof BodyTooLargeError) {
+			return new Response('This form is too large to be processed.', { status: 413 });
+		}
+		if (error instanceof BrokenBodyError) {
+			return new Response('This form is incomplete.', { status: 400 });
+		}
+		throw error;
+	}
 	const cookies = requestCookies(name => context.cookies.get(name)?.value, context.url, locals);
 	const state = await beginSession(cookies, await requestParams(context.request, context.url, locals), context.request.method);
 	locals.sessionId = state.id;
 	if (state.status === 'signed-out') {
 		// phpMyAdmin shows its login form at whatever index.php URL was requested, so the dispatcher handles signed-out requests itself.
 		locals.sessionExpired = state.expiredValidity;
-		return withShoalbaseMark(await next());
+		return withShoalbaseExtras(await next());
 	}
 
 	const { config } = state;
@@ -69,5 +81,5 @@ export const onRequest = defineMiddleware(async (context, next) => {
 		await connection.close();
 		throw error;
 	}
-	return closeAfterBody(withShoalbaseMark(response), () => connection.close());
+	return closeAfterBody(withShoalbaseExtras(response), () => connection.close());
 });

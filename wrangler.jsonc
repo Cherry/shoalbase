@@ -23,6 +23,11 @@
 			{
 				"name": "PMA_SESSIONS",
 				"class_name": "PmaSessionObject"
+			},
+			// Counts the failed logins of each client.
+			{
+				"name": "LOGIN_LIMITS",
+				"class_name": "LoginLimiter"
 			}
 		]
 	},
@@ -30,6 +35,10 @@
 		{
 			"tag": "v1",
 			"new_sqlite_classes": ["PmaSessionObject"]
+		},
+		{
+			"tag": "v2",
+			"new_sqlite_classes": ["LoginLimiter"]
 		}
 	]
 }

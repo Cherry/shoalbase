@@ -10,12 +10,16 @@ import {
 	validUtf8OrEmpty,
 } from './bytes.ts';
 import {
+	type FileStream,
+	SingleFileStream,
+	ZipFileStream,
 	crc32,
 	createZip,
 	dosTime,
 	gzencode,
 	separateFileNames,
 } from './compress.ts';
+import { detectCompression, zipContents, zipFileCount } from './import-file.ts';
 
 const encoder = new TextEncoder();
 
@@ -74,8 +78,13 @@ describe('binary bytes in export text', () => {
 		expect([...encodeOutput(text)]).toEqual([0xC3, 0xA9, 0x20, 0x00, 0xFF, 0x80, 0x20, 0xC3, 0xBC]);
 	});
 
+	it('leaves private-use characters in text alone, such as those of icon fonts', () => {
+		expect(new TextDecoder().decode(encodeOutput('icon \u{F7A0}'))).toBe('icon \u{F7A0}');
+	});
+
 	it('turns invalid UTF-8 into replacement characters and converts byte arrays back', () => {
 		expect(substituteInvalid('aÿbÃ©')).toBe('a�bé');
+		expect(substituteInvalid('plain')).toBe('plain');
 		expect(bytesToString(new Uint8Array([0x41, 0xFF]))).toBe('Aÿ');
 	});
 
@@ -103,5 +112,77 @@ describe('binary bytes in export text', () => {
 	it('blanks text whose bytes are not valid UTF-8, as htmlspecialchars() does without ENT_SUBSTITUTE', () => {
 		expect(validUtf8OrEmpty(`a ${escapeBinary('â\u{82}¬')} ü`)).toBe('a € ü');
 		expect(validUtf8OrEmpty(`a ${escapeBinary('ÿ')}`)).toBe('');
+	});
+});
+
+describe('streamed files', () => {
+	const collect = async (file: FileStream, write: () => Promise<void>): Promise<Uint8Array> => {
+		const [body] = await Promise.all([new Response(file.readable).arrayBuffer(), write()]);
+		return new Uint8Array(body);
+	};
+
+	it.each([[false], [true]])('passes the written bytes through, with gzip %s', async (gzip) => {
+		const file = new SingleFileStream(gzip);
+		const body = await collect(file, async () => {
+			await file.write(encoder.encode('SELECT 1;\n'));
+			await file.write(encoder.encode('SELECT 2;\n'));
+			await file.close();
+		});
+		const plain = gzip ? gunzipSync(body) : body;
+		expect(new TextDecoder().decode(plain)).toBe('SELECT 1;\nSELECT 2;\n');
+	});
+
+	it('starts a new zip entry whenever the part changes', async () => {
+		const file = new ZipFileStream(new Date(Date.UTC(2024, 0, 1)), part => `db_${part}.sql`);
+		const zip = await collect(file, async () => {
+			await file.write(encoder.encode('CREATE'), 'a');
+			await file.write(encoder.encode(' TABLE'), 'a');
+			await file.write(encoder.encode('INSERT'), 'b');
+			await file.close();
+		});
+		expect(detectCompression(zip)).toBe('application/zip');
+		expect(zipFileCount(zip)).toBe(2);
+		const read = async (name: string) => {
+			const chunks = await Array.fromAsync(await zipContents(zip, { pattern: new RegExp(name), source: name }));
+			return Buffer.concat(chunks).toString();
+		};
+		expect(await read('db_a.sql')).toBe('CREATE TABLE');
+		expect(await read('db_b.sql')).toBe('INSERT');
+		const view = new DataView(zip.buffer);
+		const directory = view.getUint32(zip.length - 6, true);
+		expect(view.getUint32(directory + 16, true)).toBe(crc32(encoder.encode('CREATE TABLE')));
+	});
+
+	it('writes a valid empty zip', async () => {
+		const file = new ZipFileStream(new Date(0), part => part);
+		expect(zipFileCount(await collect(file, () => file.close()))).toBe(0);
+	});
+
+	const files: [string, () => FileStream][] = [
+		['plain', () => new SingleFileStream(false)],
+		['gzip', () => new SingleFileStream(true)],
+		['zip', () => new ZipFileStream(new Date(0), part => part)],
+	];
+
+	it.each(files)('stops the writer when a %s download is cancelled', async (_name, open) => {
+		const file = open();
+		const reader = file.readable.getReader();
+		const noise = crypto.getRandomValues(new Uint8Array(65536));
+		const writing = (async () => {
+			for (;;) {
+				await file.write(noise, 'part');
+			}
+		})();
+		await reader.read();
+		await reader.cancel(new Error('cancelled'));
+		await expect(writing).rejects.toThrow('cancelled');
+	});
+
+	it.each(files)('breaks a %s download off when it is aborted', async (_name, open) => {
+		const file = open();
+		const body = new Response(file.readable).arrayBuffer();
+		await file.write(encoder.encode('half'), 'part');
+		await file.abort(new Error('lost connection'));
+		await expect(body).rejects.toThrow('lost connection');
 	});
 });

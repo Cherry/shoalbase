@@ -110,9 +110,7 @@ async function getTabs(context: PmaContext, table: string): Promise<{ level: Men
 	}
 	const isSuperUser = await dbi.isSuperUser();
 	const createOrGrant = await isCreateOrGrantUser(dbi);
-	// Upstream keeps this in SessionCache; without a server-side session it is asked once per request.
-	const binaryLogs = await dbi.fetchResult('SHOW BINARY LOGS', 'Log_name');
-	const flags = { isSuperUser, isCreateOrGrantUser: createOrGrant, hasBinaryLogs: binaryLogs.size > 0 };
+	const flags = { isSuperUser, isCreateOrGrantUser: createOrGrant, hasBinaryLogs: await dbi.hasBinaryLogs() };
 	return { level: 'server', tabs: getServerTabs(flags, route), urlParams: {} };
 }
 

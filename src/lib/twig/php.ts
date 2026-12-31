@@ -28,6 +28,10 @@ const emptyStringValues: Set<unknown> = new Set([null, undefined, false]);
 
 /** Mirrors PHP's (string) cast, including float formatting with the default precision of 14. */
 export function phpString(value: unknown): string {
+	// Nearly every value is a string, and looking a long one up in the Set would hash all of it.
+	if (typeof value === 'string') {
+		return value;
+	}
 	if (emptyStringValues.has(value)) {
 		return '';
 	}
@@ -43,6 +47,11 @@ export function phpString(value: unknown): string {
 /** PHP's trim() strips only these characters, unlike String.prototype.trim(). */
 export function phpTrim(value: string): string {
 	return value.replaceAll(/^[\t\n\v\r\0 ]+|[\t\n\v\r\0 ]+$/g, '');
+}
+
+/** mb_strlen(), without splitting long statements into characters. */
+export function characterCount(text: string): number {
+	return text.length - (text.match(/[\u{10000}-\u{10FFFF}]/gu)?.length ?? 0);
 }
 
 const htmlEntities: Record<string, string> = {

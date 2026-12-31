@@ -23,6 +23,7 @@ import { urlencode } from '../../../../lib/twig/php.ts';
 import { renderTemplate } from '../../../twig/render.ts';
 import { renderErrors } from '../../core/page-settings.ts';
 
+import type { UploadedFile } from '../../../../lib/multipart.ts';
 import type { ControllerContext } from '../../dispatcher.ts';
 
 // $GLOBALS['config']->get('max_upload_size') with the image's 2M upload_max_filesize.
@@ -47,9 +48,9 @@ function download(context: ControllerContext, extension: string, mimeType: strin
 /** The uploaded settings file, or the json field (filled from local storage) when no usable file came with the form. */
 async function importedJson(context: ControllerContext): Promise<string> {
 	const { post } = context.request;
-	const file = context.files.import_file as File | undefined;
+	const file = context.files.import_file as UploadedFile | undefined;
 	if (post.import_type === 'text_file' && file !== undefined && file.name !== '' && file.size <= MAX_UPLOAD_SIZE) {
-		return file.text();
+		return new TextDecoder().decode(file.bytes);
 	}
 	return typeof post.json === 'string' ? post.json : '';
 }

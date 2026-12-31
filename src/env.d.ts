@@ -7,6 +7,8 @@ interface Env {
 	PMA_SERVERS?: string;
 	/** One Durable Object per phpMyAdmin session, holding $_SESSION (src/server/session-object.ts). */
 	PMA_SESSIONS: DurableObjectNamespace<import('~/server/session-object').PmaSessionObject>;
+	/** One Durable Object per client address, counting its failed logins (src/server/login-limiter.ts). */
+	LOGIN_LIMITS: DurableObjectNamespace<import('~/server/login-limiter').LoginLimiter>;
 }
 
 /** The part of workerd's HTMLRewriter that src/server/branding.ts uses; it does not exist in Node. */
@@ -92,7 +94,7 @@ declare namespace App {
 		/** Set-Cookie lines for the response by cookie name, so a later line for a cookie replaces an earlier one. */
 		cookieLines?: Map<string, string>;
 		/** The parsed form body of a POST, read once and shared by the middleware and the dispatcher; null when there is none. */
-		form?: FormData | null;
+		form?: import('~/lib/multipart').MultipartForm | null;
 		/** The signed-in account's lazily opened MySQL link, set together with `auth`. */
 		connection?: import('~/lib/connection').RequestConnection;
 		/** The signed-in MySQL account; absent when signed out and on url.php and js/messages.php. */

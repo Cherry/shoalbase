@@ -1,12 +1,15 @@
 // The state one export shares between Export.php and its plugin: posted options as $GLOBALS, the output buffers and aliases.
-import { escapeBinary, validUtf8OrEmpty } from '../../../../lib/pma/export-import/bytes.ts';
+import { encodeOutput, escapeBinary, validUtf8OrEmpty } from '../../../../lib/pma/export-import/bytes.ts';
 import { BINARY_CHARSET, type FieldMetadata, FieldType } from '../../../../lib/pma/field-metadata.ts';
 import { phpCompareStrings } from '../../../../lib/pma/php-compare.ts';
 import { htmlspecialchars } from '../../../../lib/twig/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
 
+import type { FileStream } from '../../../../lib/pma/export-import/compress.ts';
 import type { PluginProperties } from '../../../../lib/pma/export-import/properties.ts';
 import type { PmaContext } from '../../core/context.ts';
+import type { DbiValue } from '../../core/dbi.ts';
+import type { RowStream } from '../../core/row-stream.ts';
 
 /** $aliases: [db => [alias, tables => [table => [alias, columns => [column => alias]]]]]. */
 export type ExportAliases = Record<string, {
@@ -21,16 +24,89 @@ export class PhpError extends Error {
 	}
 }
 
+// Smaller exports are built whole, which keeps phpMyAdmin's exact bytes and lets an error still replace the file.
+const STREAM_THRESHOLD = 2_097_152;
+// Bigger exports then go out in pieces of at least this size, so many small tables do not become many small writes.
+const STREAM_CHUNK = 65536;
+const ROW_BATCH = 262144;
+
 /** Export::outputHandler() and the buffers it fills. */
 export class ExportOutput {
+	private readonly startStreaming: (body: FileStream['readable']) => void;
+	private file: FileStream | undefined;
+	private held = 0;
 	/** What PHP echoes straight away: the file body, or HTML-escaped text for "View output as text". */
 	readonly echoed: string[] = [];
 	dumpBuffer = '';
 	readonly dumpBufferObjects = new Map<string, string>();
+	/** Resolves with the file's body once the export outgrows the buffers; never settles for one that does not. */
+	readonly streamed: Promise<FileStream['readable']>;
+	/** The name the next saveObjectInBuffer() will use, which a streamed zip needs before the object is complete. */
+	nextObject = '';
 
-	constructor(private readonly bufferNeeded: boolean, private readonly asfile: boolean) {}
+	constructor(
+		private readonly bufferNeeded: boolean,
+		private readonly asfile: boolean,
+		private readonly separateFiles: boolean,
+		private readonly openFile: () => FileStream,
+	) {
+		const { promise, resolve } = Promise.withResolvers<FileStream['readable']>();
+		this.streamed = promise;
+		this.startStreaming = resolve;
+	}
+
+	/** Moves finished output into the file stream, at the speed the browser takes it. */
+	private async flush(file: FileStream): Promise<void> {
+		for (const [name, text] of this.dumpBufferObjects) {
+			await file.write(encodeOutput(text), name);
+		}
+		this.dumpBufferObjects.clear();
+		this.held = this.dumpBuffer.length;
+		// A part whose name is not known yet waits for saveObjectInBuffer().
+		if (this.separateFiles && this.nextObject === '') {
+			return;
+		}
+		const text = this.echoed.join('') + this.dumpBuffer;
+		this.echoed.length = 0;
+		this.dumpBuffer = '';
+		this.held = 0;
+		if (text !== '') {
+			await file.write(encodeOutput(text), this.nextObject);
+		}
+	}
+
+	/** How many bytes of rows to read at a time. "View output as text" stays in memory anyway, and its page needs the connection again. */
+	get rowBatch(): number {
+		return this.asfile ? ROW_BATCH : Infinity;
+	}
+
+	/** Called between batches of rows and between tables, where a big export hands over what it has so far. */
+	async drain(): Promise<void> {
+		if (!this.asfile || this.held < (this.file === undefined ? STREAM_THRESHOLD : STREAM_CHUNK)) {
+			return;
+		}
+		if (this.file === undefined) {
+			this.file = this.openFile();
+			this.startStreaming(this.file.readable);
+		}
+		await this.flush(this.file);
+	}
+
+	/** Completes a streamed file. */
+	async finish(): Promise<void> {
+		if (this.file !== undefined) {
+			await this.flush(this.file);
+			await this.file.close();
+		}
+	}
+
+	/** Breaks a streamed download off. */
+	async abort(error: unknown): Promise<void> {
+		await this.file?.abort(error);
+	}
 
 	write(line: string): boolean {
+		this.held += line.length;
 		if (this.bufferNeeded) {
 			this.dumpBuffer += line;
 		} else if (this.asfile) {
@@ -106,6 +182,20 @@ export abstract class ExportPlugin {
 
 	protected get crlf(): string {
 		return this.run.crlf;
+	}
+
+	/** Writes every row, letting the finished part of a big file go out between batches. No query can run inside `write`. */
+	protected async eachRow(result: RowStream, write: (row: DbiValue[]) => void): Promise<void> {
+		try {
+			for (let rows = await result.nextRows(); rows !== null; rows = await result.nextRows()) {
+				for (const row of rows) {
+					write(row);
+				}
+				await this.run.out.drain();
+			}
+		} finally {
+			result.close();
+		}
 	}
 
 	abstract exportHeader(): Promise<boolean>;
