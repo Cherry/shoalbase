@@ -58,6 +58,8 @@ const isEmpty = (value: unknown): boolean => ([undefined, null, '', '0', false] 
 export interface ImportMessage {
 	message: string | null;
 	go_back_url: string | null;
+	/** The UPLOAD_IDENTIFIER of the import the message is about. */
+	upload_id?: unknown;
 }
 
 function importMessage(context: PmaContext): ImportMessage {
@@ -286,6 +288,7 @@ const runImport: Controller = async (context) => {
 	const message = importMessage(context);
 	message.message = null;
 	message.go_back_url = null;
+	message.upload_id = post.UPLOAD_IDENTIFIER;
 	context.session.data.is_multi_query ??= false;
 	recordFinishedUpload(context);
 

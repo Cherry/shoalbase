@@ -19,6 +19,8 @@ async function normalizeVolatileText(page: Page): Promise<void> {
 				// Server 1 is the same MySQL 8.4 container, named by its Docker host on the oracle and by IP on ours.
 				.replaceAll(/\bdbadmin-mysql\b(?!-)/g, '127.0.0.1')
 				.replaceAll(/\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\b/g, '2000-01-01 00:00:00')
+				// The import page allows larger uploads than the official image does.
+				.replaceAll(/\(Max: (?:2,048K|95M)iB\)/g, '(Max: 0 B)')
 				// The console stamps each query with the browser clock, unpadded, in a text node of its own.
 				.replaceAll(/\b\d{1,2}:\d{1,2}:\d{1,2}\b/g, '0:00:00');
 			if (next !== text) {

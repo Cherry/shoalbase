@@ -119,6 +119,15 @@ describe('readMultipart', () => {
 		await expect(collectBytes(cut.upload?.chunks() as AsyncGenerator<Uint8Array>, 1000)).rejects.toThrow(BrokenBodyError);
 	});
 
+	it.each(['--b--', '--b--\r\n', '--b--\r\nepilogue'])('accepts a form that ends with %j', async (end) => {
+		const body = new TextEncoder().encode(`--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n${end}`);
+		for (const size of [1, 4096]) {
+			const { fields } = await readMultipart(bodyOf(body, size), 'b', options);
+			expect(fields).toEqual([['a', '1']]);
+		}
+		await expect(readMultipart(bodyOf(body.subarray(0, body.indexOf(0x31) + 6), 4096), 'b', options)).rejects.toThrow(BrokenBodyError);
+	});
+
 	it('refuses a part with an endless header and reads a part without a name', async () => {
 		const part = (headers: string): Uint8Array => new TextEncoder().encode(`--b\r\n${headers}\r\n\r\nvalue\r\n--b--\r\n`);
 		await expect(readMultipart(bodyOf(part(`X: ${'x'.repeat(20000)}`), 4096), 'b', options)).rejects.toThrow(BodyTooLargeError);

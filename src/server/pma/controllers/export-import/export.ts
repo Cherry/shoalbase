@@ -601,9 +601,11 @@ async function withLock(run: ExportRun, tables: string[], task: () => Promise<vo
 		return;
 	}
 	await dbi.tryQuery(`LOCK TABLES ${tables.map(name => `${backquote(db)}.${backquote(name)} READ`).join(', ')}`);
+	run.out.holdsLocks = true;
 	try {
 		await task();
 	} finally {
+		run.out.holdsLocks = false;
 		// A cancelled export has dropped its connection, which released the locks already.
 		await dbi.tryQuery('UNLOCK TABLES').catch(() => {});
 	}

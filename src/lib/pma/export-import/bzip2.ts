@@ -52,10 +52,11 @@ class BitReader {
 		return (this.buffer >>> this.available) & ((1 << count) - 1);
 	}
 
-	/** Moves to the next whole byte and says whether there is one. */
-	atNextByte(): boolean {
-		this.available -= this.available % 8;
-		return this.available > 0 || this.offset < this.bytes.length;
+	/** Moves to the next whole byte and says whether a stream starts there, with "BZh" and its level. */
+	atStream(): boolean {
+		// bits() never reads a byte ahead, so only the rest of the current one is dropped.
+		this.available = 0;
+		return /^BZh[1-9]$/.test(String.fromCodePoint(...this.bytes.subarray(this.offset, this.offset + 4)));
 	}
 }
 
@@ -313,19 +314,19 @@ function *expandBlock({ data, origin, crc: expected }: Block): Generator<Uint8Ar
 	yield output.subarray(0, size);
 }
 
-/** bzread() of the whole file, including files made of several bzip2 streams, which parallel compressors write. */
+/** bzread() of the whole file with all its streams, as parallel compressors write several. Like the bzip2 tool, it ignores other data after a stream. */
 export async function *bunzip2(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
 	const reader = new BitReader(chunks[Symbol.asyncIterator]());
 	await reader.fill(MAX_BLOCK_INPUT);
+	if (!reader.atStream()) {
+		throw new DamagedFileError();
+	}
 	do {
-		const signature = reader.bits(24);
+		reader.bits(24);
 		const level = reader.bits(8) - 0x30;
-		if (signature !== 0x42_5A_68 || level < 1 || level > 9) {
-			throw new DamagedFileError();
-		}
 		for (let block = readBlock(reader, level * 100000); block !== null; block = readBlock(reader, level * 100000)) {
 			yield* expandBlock(block);
 			await reader.fill(MAX_BLOCK_INPUT);
 		}
-	} while (reader.atNextByte());
+	} while (reader.atStream());
 }

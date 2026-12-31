@@ -6,6 +6,7 @@ import { Message } from '../../../../lib/pma/message.ts';
 import { isNumericString } from '../../../../lib/pma/php-compare.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
 import { Table } from '../../core/table.ts';
+import { getTriggers } from '../export/engine.ts';
 
 import type { DbiRow } from '../../core/dbi.ts';
 
@@ -88,10 +89,15 @@ class RowWriter {
 
 /**
  * Whether several rows in one INSERT behave like one INSERT per row: a failure must leave none of the rows behind, which takes a
- * transactional table, and without strict mode only a single row refuses NULL in a NOT NULL column instead of storing 0 or ''.
+ * transactional table without triggers, as those may write to other tables, and without strict mode only a single row refuses
+ * NULL in a NOT NULL column instead of storing 0 or ''.
  */
 async function canBatchRows({ context }: ImportRun): Promise<boolean> {
 	if (!await Table.get(context, context.table, context.db).isEngine('INNODB')) {
+		return false;
+	}
+	const triggers = await getTriggers(context, context.db, context.table);
+	if (triggers.length > 0) {
 		return false;
 	}
 	const sqlMode = await context.dbi.fetchValue('SELECT @@sql_mode');

@@ -36,8 +36,13 @@ export class ImportSql implements ImportPlugin {
 		}
 		let heldBack = '';
 		while (!run.error) {
+			const before = buffer.query.length;
 			const statement = buffer.extract();
 			if (isEmpty(statement)) {
+				// A DELIMITER line also gives '', and more statements may follow it in the buffer.
+				if (buffer.query.length < before) {
+					continue;
+				}
 				if (buffer.query.length > STATEMENT_LIMIT) {
 					throw new ImportFileError('The import stopped at a statement longer than 16 million characters, which can also mean that a quote or comment before it is not closed. Statements before it may already have been run.');
 				}

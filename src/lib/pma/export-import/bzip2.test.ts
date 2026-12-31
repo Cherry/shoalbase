@@ -46,6 +46,11 @@ describe('bunzip2', () => {
 		}
 	});
 
+	it.each(['\0'.repeat(20), 'B', 'BZh0', 'other data'])('ignores %j after the last stream', async (rest) => {
+		const small = text(await bunzip2(bytes(SMALL)));
+		expect(text(await bunzip2(Buffer.concat([bytes(SMALL), Buffer.from(rest)])))).toBe(small);
+	});
+
 	it('decodes a full block', async () => {
 		const result = text(await bunzip2(bytes(BLOCKS)));
 		expect(result.length).toBe(114450);

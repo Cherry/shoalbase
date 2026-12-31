@@ -78,6 +78,22 @@ class PartReader {
 
 	constructor(private readonly body: AsyncGenerator<Uint8Array>) {}
 
+	private async receive(): Promise<void> {
+		const { done, value } = await this.body.next();
+		if (done) {
+			throw new BrokenBodyError('The request ended before the end of the form.');
+		}
+		this.pending = Buffer.concat([this.pending, value]);
+	}
+
+	/** Whether `marker` comes next; it is not consumed. */
+	async startsWith(marker: Buffer): Promise<boolean> {
+		while (this.pending.length < marker.length) {
+			await this.receive();
+		}
+		return this.pending.subarray(0, marker.length).equals(marker);
+	}
+
 	/** The data before `delimiter`, which is consumed too. */
 	async *until(delimiter: Buffer): AsyncGenerator<Uint8Array> {
 		for (;;) {
@@ -93,11 +109,8 @@ class PartReader {
 			if (safe > 0) {
 				yield this.pending.subarray(0, safe);
 			}
-			const { done, value } = await this.body.next();
-			if (done) {
-				throw new BrokenBodyError('The request ended before the end of the form.');
-			}
-			this.pending = Buffer.concat([this.pending.subarray(safe), value]);
+			this.pending = this.pending.subarray(safe);
+			await this.receive();
 		}
 	}
 
@@ -141,12 +154,14 @@ export async function readMultipart(body: ReadableStream<Uint8Array>, boundary: 
 	const delimiter = Buffer.from(`\r\n--${boundary}`);
 	const lineEnd = Buffer.from('\r\n');
 	const headerEnd = Buffer.from('\r\n\r\n');
+	const formEnd = Buffer.from('--');
 	const form: MultipartForm = { fields: [], files: {} };
 	let left = limit;
 	let streaming = false;
 	await reader.text(delimiter, HEADER_LIMIT);
-	// The last boundary is followed by "--" instead of only a line break.
-	for (let mark = await reader.text(lineEnd, HEADER_LIMIT); !mark.startsWith('--'); mark = await reader.text(lineEnd, HEADER_LIMIT)) {
+	// Clients may leave out the line break after the last boundary, so it is not waited for.
+	while (!await reader.startsWith(formEnd)) {
+		await reader.text(lineEnd, HEADER_LIMIT);
 		const headers = await reader.text(headerEnd, HEADER_LIMIT);
 		const name = dispositionValue(headers, 'name') ?? '';
 		const fileName = dispositionValue(headers, 'filename');

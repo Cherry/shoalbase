@@ -29,6 +29,8 @@ const STREAM_THRESHOLD = 2_097_152;
 // Bigger exports then go out in pieces of at least this size, so many small tables do not become many small writes.
 const STREAM_CHUNK = 65536;
 const ROW_BATCH = 262144;
+/** How long a download may stand still while the export keeps tables locked, which blocks everyone who writes to them. */
+const LOCKED_STALL_MS = 60000;
 
 /** Export::outputHandler() and the buffers it fills. */
 export class ExportOutput {
@@ -43,6 +45,8 @@ export class ExportOutput {
 	readonly streamed: Promise<FileStream['readable']>;
 	/** The name the next saveObjectInBuffer() will use, which a streamed zip needs before the object is complete. */
 	nextObject = '';
+	/** Set while the export keeps tables locked, so that a paused download cannot keep them locked for good. */
+	holdsLocks = false;
 
 	constructor(
 		private readonly bufferNeeded: boolean,
@@ -75,6 +79,16 @@ export class ExportOutput {
 		}
 	}
 
+	private async flushOrStall(file: FileStream): Promise<void> {
+		const { promise: stalled, reject } = Promise.withResolvers<never>();
+		const timer = setTimeout(() => reject(new Error('The download stood still while the export kept tables locked.')), LOCKED_STALL_MS);
+		try {
+			await Promise.race([this.flush(file), stalled]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
 	/** How many bytes of rows to read at a time. "View output as text" stays in memory anyway, and its page needs the connection again. */
 	get rowBatch(): number {
 		return this.asfile ? ROW_BATCH : Infinity;
@@ -89,7 +103,11 @@ export class ExportOutput {
 			this.file = this.openFile();
 			this.startStreaming(this.file.readable);
 		}
-		await this.flush(this.file);
+		if (this.holdsLocks) {
+			await this.flushOrStall(this.file);
+		} else {
+			await this.flush(this.file);
+		}
 	}
 
 	/** Completes a streamed file. */
