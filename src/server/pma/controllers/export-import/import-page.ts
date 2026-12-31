@@ -19,8 +19,8 @@ import { checkDbTableExists } from '../table-structure/common.ts';
 import type { PmaContext } from '../../core/context.ts';
 import type { Controller } from '../../dispatcher.ts';
 
-/** upload_max_filesize of the official image (UPLOAD_LIMIT=2048K), which $GLOBALS['config']->get('max_upload_size') reports. */
-export const MAX_UPLOAD_SIZE = 2_097_152;
+/** 95 MiB: Cloudflare refuses requests over 100 MB on its Free and Pro plans, and the form needs some of that. */
+const MAX_UPLOAD_SIZE = 99_614_720;
 
 /** The upload progress handler Ajax::uploadProgressSetup() picks: the image ships the uploadprogress extension. */
 export const UPLOAD_HANDLER = String.raw`PhpMyAdmin\Plugins\Import\Upload\UploadProgress`;

@@ -1,15 +1,11 @@
 import type { APIContext } from 'astro';
 import type { RequestConnection } from '~/lib/connection';
+import type { MultipartForm, StreamedFile, UploadedFile } from '~/lib/multipart';
 
 import { authCookieName } from '~/lib/auth';
 import { currentDatabaseAndTable, withLinkState } from '~/lib/pma/dbi-sql';
 import { Message } from '~/lib/pma/message';
-import {
-	type PmaRequest,
-	type RequestParams,
-	buildPmaRequest,
-	paramsFrom,
-} from '~/lib/pma-request';
+import { type PmaRequest, buildPmaRequest, paramsFrom } from '~/lib/pma-request';
 import { matchRoute } from '~/lib/pma-router';
 import { htmlspecialchars } from '~/lib/twig/php';
 import { getCommon } from '~/lib/twig/url';
@@ -33,7 +29,9 @@ export interface ControllerContext extends PmaContext {
 	/** Placeholders of the matched upstream route, such as {engine}. */
 	params: Record<string, string>;
 	/** $_FILES: uploaded files of a multipart POST by field name. */
-	files: Record<string, File>;
+	files: Record<string, UploadedFile>;
+	/** The file of the import form, which is still being uploaded. */
+	upload?: StreamedFile;
 }
 
 export type Controller = (context: ControllerContext) => Promise<Response>;
@@ -79,6 +77,7 @@ const signedOut = async (astro: APIContext, request: PmaRequest, rawPost: Record
 			password: typeof rawPost.pma_password === 'string' ? rawPost.pma_password : '',
 			server: rawPost.server,
 			access: { guid: requested.guid, accessTime: requested.access_time },
+			clientAddress: astro.request.headers.get('CF-Connecting-IP'),
 		});
 		if (attempt.status === 'signed-in') {
 			// rememberCredentials(): the home page of the server, keeping the requested database and table.
@@ -99,7 +98,7 @@ const signedOut = async (astro: APIContext, request: PmaRequest, rawPost: Record
 };
 
 /** Runs the controller of a signed-in request's route. */
-const runRoute = async (astro: APIContext, request: PmaRequest, auth: NonNullable<App.Locals['auth']>, files: Record<string, File>, connect: RequestConnection['get']): Promise<Response> => {
+const runRoute = async (astro: APIContext, request: PmaRequest, auth: NonNullable<App.Locals['auth']>, form: MultipartForm | null, connect: RequestConnection['get']): Promise<Response> => {
 	const { method } = request;
 	const match = matchRoute(upstreamRoutes, method, request.route);
 	const context = createPmaContext({
@@ -131,24 +130,15 @@ const runRoute = async (astro: APIContext, request: PmaRequest, auth: NonNullabl
 		return context.response.response();
 	}
 	// Controllers change globals such as db on the same object the renderer reads, so the context is extended rather than copied.
-	return controllers[match.route.controller](Object.assign(context, { astro, params: match.params, files }));
+	return controllers[match.route.controller](Object.assign(context, { astro, params: match.params, files: form?.files ?? {}, upload: form?.upload }));
 };
 
 // Runs the request; dispatch() then stores $_SESSION and adds the cookies, as PHP does when the script ends.
 const dispatchRequest = async (astro: APIContext): Promise<Response> => {
 	const method = astro.request.method;
 	const query = paramsFrom(astro.url.searchParams.entries());
-	let rawPost: RequestParams = {};
-	const files: Record<string, File> = {};
-	const formData = await requestForm(astro.request, astro.locals);
-	if (formData) {
-		rawPost = paramsFrom(formData.entries());
-		for (const [name, value] of formData.entries()) {
-			if (typeof value !== 'string') {
-				files[name] = value;
-			}
-		}
-	}
+	const form = await requestForm(astro.request, astro.locals);
+	const rawPost = paramsFrom(form?.fields ?? []);
 	const { auth, connection } = astro.locals;
 	// rawPost is already parsed; parsing it again would drop the name[] lists.
 	const request = buildPmaRequest(method, query, rawPost, auth?.token);
@@ -167,7 +157,7 @@ const dispatchRequest = async (astro: APIContext): Promise<Response> => {
 	};
 	let response: Response | undefined;
 	try {
-		response = await runRoute(astro, request, auth, files, connect);
+		response = await runRoute(astro, request, auth, form, connect);
 	} catch (error) {
 		if (connectionError === undefined) {
 			throw error;
@@ -188,7 +178,9 @@ const dispatchRequest = async (astro: APIContext): Promise<Response> => {
 /** phpMyAdmin's front controller: index.php?route=... */
 export const dispatch = async (astro: APIContext): Promise<Response> => {
 	const response = await withLinkState(() => withParserState(() => dispatchRequest(astro)));
-	const { session, sessionId, cookieLines } = astro.locals;
+	const { session, sessionId, cookieLines, form } = astro.locals;
+	// Browsers drop a response that arrives before they have sent the whole file; one that went away needs no answer.
+	await form?.upload?.drain().catch(() => {});
 	if (session && sessionId !== undefined) {
 		await saveSession(sessionId, session);
 	}

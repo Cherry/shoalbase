@@ -25,7 +25,9 @@ import type { Controller } from '../../dispatcher.ts';
 /** UploadProgress::getIdKey(). */
 const ID_KEY = 'UPLOAD_IDENTIFIER';
 
-/** How long the status polls wait for an import result: prod's max_execution_time. */
+/** How long after the form was shown its upload may still be running; 95 MiB take 13 minutes at 1 Mbit/s. */
+const MAX_UPLOAD_SECONDS = 1800;
+/** How long the page then waits for the result of the import: prod's max_execution_time. */
 const MAX_WAIT_SECONDS = 600;
 const RETRY_MS = 250;
 
@@ -64,8 +66,13 @@ function uploadStatus(context: PmaContext): Promise<Response> {
 		const stored = (context.session.data.__upload_status as Record<string, unknown> | undefined)?.[id] as UploadStatus | undefined;
 		status = stored ?? finishedUpload(id);
 		// The upload id is a uniqid(), so its first 8 hex digits say when the form was shown; old forms stop waiting.
-		if (stored === undefined && (Date.now() / 1000) - Number.parseInt(id.slice(0, 8), 16) < MAX_WAIT_SECONDS) {
+		if (stored === undefined && (Date.now() / 1000) - Number.parseInt(id.slice(0, 8), 16) < MAX_UPLOAD_SECONDS) {
 			status = { ...status, finished: false };
+		}
+		// The page loads the message next, which must not be the one of an earlier import.
+		const message = context.session.data.Import_message as ImportMessage | undefined;
+		if (status.finished && message?.upload_id !== id) {
+			delete context.session.data.Import_message;
 		}
 	}
 	return disabledResponse(context, 'application/json; charset=UTF-8', JSON.stringify(status), [['X-Content-Type-Options', 'nosniff']]);

@@ -37,6 +37,7 @@ import { signSqlQuery } from '../../core/sql-signature.ts';
 import { mysqlDie } from '../server/mysql-die.ts';
 import { forwardTo } from '../table-structure/common.ts';
 
+import type { UploadedFile } from '../../../../lib/multipart.ts';
 import type { PmaContext } from '../../core/context.ts';
 import type { Controller, ControllerContext } from '../../dispatcher.ts';
 
@@ -48,18 +49,14 @@ function parseStr(query: string): PhpArray {
 }
 
 const UPLOAD_TOO_LARGE = 'The uploaded file exceeds the limit of 2 MiB, so nothing was saved.';
+const FORM_TOO_LARGE = 'The uploaded files exceed the limit of 16 MiB together, so nothing was saved.';
 
 /** File::checkTblChangeForm() + getContent(): the uploaded file as 0x-hex, or false when none was chosen. */
-async function uploadedValue(file: File | undefined): Promise<string | false> {
+function uploadedValue(file: UploadedFile | undefined): string | false {
 	if (file === undefined || file.name === '') {
 		return false;
 	}
-	const bytes = new Uint8Array(await file.arrayBuffer());
-	let hex = '';
-	for (const byte of bytes) {
-		hex += byte.toString(16).padStart(2, '0');
-	}
-	return `0x${hex}`;
+	return `0x${Buffer.from(file.bytes).toString('hex')}`;
 }
 
 function asStringMap(value: PhpValue | undefined): PhpArray | null {
@@ -308,7 +305,11 @@ async function replace(context: ControllerContext): Promise<Response> {
 				response.globals.message = Message.error(UPLOAD_TOO_LARGE);
 				return forwardToInclude(context, '/table/change', post);
 			}
-			const uploaded = await uploadedValue(file);
+			if (file?.isTruncated) {
+				response.globals.message = Message.error(FORM_TOO_LARGE);
+				return forwardToInclude(context, '/table/change', post);
+			}
+			const uploaded = uploadedValue(file);
 			if (uploaded !== false) {
 				currentValue = uploaded;
 			}

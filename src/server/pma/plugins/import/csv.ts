@@ -1,10 +1,12 @@
 // Ports of Plugins\Import\ImportCsv and ImportLdi.
 import { ImportDie, type ImportPlugin, type ImportRun } from './engine.ts';
-import { invalidCsvOption, parseCsv, unescapeCsvOption } from '../../../../lib/pma/export-import/csv-import.ts';
+import { CsvReader, invalidCsvOption, unescapeCsvOption } from '../../../../lib/pma/export-import/csv-import.ts';
 import { analyzeTable } from '../../../../lib/pma/export-import/import-analysis.ts';
 import { Message } from '../../../../lib/pma/message.ts';
 import { isNumericString } from '../../../../lib/pma/php-compare.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
+import { Table } from '../../core/table.ts';
+import { getTriggers } from '../export/engine.ts';
 
 import type { DbiRow } from '../../core/dbi.ts';
 
@@ -24,6 +26,82 @@ function partialImport(run: ImportRun): number {
 		return 0;
 	}
 	return Math.max(0, Math.trunc(Number(value)));
+}
+
+/** How many characters of rows one INSERT may hold, which even in UTF-8 stays below the 1 MiB max_allowed_packet of old servers. */
+const BATCH_LENGTH = 262144;
+
+/** Runs one INSERT per row as phpMyAdmin does, and combines the rows of long files, which would otherwise wait for the server once per row. */
+class RowWriter {
+	private rows: string[] = [];
+	private length = 0;
+
+	constructor(
+		private readonly run: ImportRun,
+		private readonly sqlStart: string,
+		private readonly sqlEnd: string,
+		private readonly canBatch: boolean,
+	) {}
+
+	private async insertOne(values: string): Promise<void> {
+		const sql = `${this.sqlStart}${values}${this.sqlEnd}`;
+		await this.run.runQuery(sql, sql);
+	}
+
+	async add(values: string): Promise<void> {
+		// The first statements are shown to the user, so they stay separate.
+		if (!this.canBatch || this.run.goSql || this.run.executedQueries < 50) {
+			await this.insertOne(values);
+			return;
+		}
+		if (this.length + values.length > BATCH_LENGTH) {
+			await this.flush();
+		}
+		this.rows.push(values);
+		this.length += values.length;
+	}
+
+	async flush(): Promise<void> {
+		const { run, rows } = this;
+		if (rows.length === 0) {
+			return;
+		}
+		this.rows = [];
+		this.length = 0;
+		await run.runQuery('', '');
+		if (run.error) {
+			return;
+		}
+		if (await run.dbi.tryQuery(`${this.sqlStart}${rows.join('), (')}${this.sqlEnd}`) !== false) {
+			run.executedQueries += rows.length;
+			return;
+		}
+		// Running the rows one by one saves those before the wrong one and shows its error, as phpMyAdmin does.
+		for (const values of rows) {
+			await this.insertOne(values);
+			if (run.error) {
+				return;
+			}
+		}
+		await run.runQuery('', '');
+	}
+}
+
+/**
+ * Whether several rows in one INSERT behave like one INSERT per row: a failure must leave none of the rows behind, which takes a
+ * transactional table without triggers, as those may write to other tables, and without strict mode only a single row refuses
+ * NULL in a NOT NULL column instead of storing 0 or ''.
+ */
+async function canBatchRows({ context }: ImportRun): Promise<boolean> {
+	if (!await Table.get(context, context.table, context.db).isEngine('INNODB')) {
+		return false;
+	}
+	const triggers = await getTriggers(context, context.db, context.table);
+	if (triggers.length > 0) {
+		return false;
+	}
+	const sqlMode = await context.dbi.fetchValue('SELECT @@sql_mode');
+	return /STRICT_(?:TRANS|ALL)_TABLES/.test(String(sqlMode));
 }
 
 export class ImportCsv implements ImportPlugin {
@@ -64,11 +142,15 @@ export class ImportCsv implements ImportPlugin {
 	}
 
 	// The analysing branch: guess the column types and create a new table, in a new database outside a database.
-	private async buildTable(run: ImportRun, parsedRows: (string | null)[][]): Promise<void> {
+	private async buildTable(run: ImportRun, rows: (string | null)[][]): Promise<void> {
 		const { context } = run;
 		const { dbi, request } = context;
-		const maxCols = Math.max(0, ...parsedRows.map(row => row.length));
-		const rows = parsedRows.map(row => [...row, ...Array.from({ length: maxCols - row.length }, () => 'NULL')]);
+		const maxCols = rows.reduce((most, row) => Math.max(most, row.length), 0);
+		for (const row of rows) {
+			while (row.length < maxCols) {
+				row.push('NULL');
+			}
+		}
 		let columnNames: string[] = [];
 		if (request.params.csv_col_names !== undefined && rows.length > 0) {
 			columnNames = (rows.shift() as (string | null)[]).map(name => (name ?? '').trimEnd());
@@ -144,34 +226,55 @@ export class ImportCsv implements ImportPlugin {
 		if (maxLines > 0) {
 			maxLinesConstraint = maxLines + 1 + (request.params.csv_col_names === undefined ? 0 : 1);
 		}
-		const data = run.getNextChunk();
-		const parsed = parseCsv(data === true ? '' : data, { ...options, maxLinesConstraint });
+		let sqlEnd = ')';
+		if (request.post.csv_replace !== undefined) {
+			sqlEnd += ' ON DUPLICATE KEY UPDATE ';
+			sqlEnd += fields.map(field => `${backquote(field.Field)} = VALUES(${backquote(field.Field)})`).join(', ');
+		}
+		const writer = new RowWriter(run, sqlTemplate, sqlEnd, !analyze && await canBatchRows(run));
+		const reader = new CsvReader({ ...options, maxLinesConstraint });
+		run.readsWholeFile = analyze;
+		const analyzed: (string | null)[][] = [];
 		let line = 1;
-		for (const values of analyze ? [] : parsed.rows) {
-			if (values.length !== fields.length) {
-				if (values.at(-1) !== ';') {
-					run.message = Message.error('Invalid column count in CSV input on line %d.');
-					run.message.addParam(line);
-					run.error = true;
+		while (!run.error && !reader.done) {
+			const data = await run.getNextChunk();
+			const rows = data === true ? reader.end() : reader.read(data);
+			if (analyze) {
+				for (const row of rows) {
+					analyzed.push(row);
+				}
+				continue;
+			}
+			for (const values of rows) {
+				if (values.length !== fields.length) {
+					if (values.at(-1) !== ';') {
+						await writer.flush();
+						if (run.error) {
+							break;
+						}
+						run.message = Message.error('Invalid column count in CSV input on line %d.');
+						run.message.addParam(line);
+						run.error = true;
+						break;
+					}
+					values.pop();
+				}
+				await writer.add(values.map(value => (value === null ? 'NULL' : `'${dbi.escapeString(value)}'`)).join(', '));
+				if (run.error) {
 					break;
 				}
-				values.pop();
+				line++;
 			}
-			let sql = sqlTemplate + values.map(value => (value === null ? 'NULL' : `'${dbi.escapeString(value)}'`)).join(', ');
-			sql += ')';
-			if (request.post.csv_replace !== undefined) {
-				sql += ' ON DUPLICATE KEY UPDATE ';
-				sql += fields.map(field => `${backquote(field.Field)} = VALUES(${backquote(field.Field)})`).join(', ');
-			}
-			await run.runQuery(sql, sql);
-			line++;
 		}
+		await writer.flush();
+		// The line limit ends the import before the end of the file.
+		run.finished = true;
 		// Splitting got stuck after the rows before it were already queued.
-		if (parsed.formatErrorLine !== null && !run.error) {
-			this.formatError(run, parsed.formatErrorLine);
+		if (reader.formatErrorLine !== null && !run.error) {
+			this.formatError(run, reader.formatErrorLine);
 		}
 		if (analyze) {
-			await this.buildTable(run, parsed.rows);
+			await this.buildTable(run, analyzed);
 		}
 		await run.runQuery('', '');
 	}

@@ -5,10 +5,10 @@ import { createPmaEnvironment } from './environment';
 import { phpScopedNodeExecutor } from './php-loop-scope';
 import { createTemplateState } from './state';
 
-async function render(templates: Record<string, string>): Promise<string> {
+async function render(templates: Record<string, string>, context: Record<string, unknown> = {}, strict = false): Promise<string> {
 	const env = createPmaEnvironment({ templates, state: () => createTemplateState({}) });
 	const template = await env.loadTemplate('t.twig');
-	return template.render(env, {}, { nodeExecutor: phpScopedNodeExecutor });
+	return template.render(env, context, { nodeExecutor: phpScopedNodeExecutor, strict });
 }
 
 describe('phpScopedNodeExecutor', () => {
@@ -23,5 +23,14 @@ describe('phpScopedNodeExecutor', () => {
 			'i.twig': '{% for c in [3] %}{% set leaked = c %}{% endfor %}[{{ leaked }}]',
 		};
 		expect(await render(templates)).toBe('[][]');
+	});
+
+	it('reads variables as Twing does: null and unknown ones print nothing, and the special names still work', async () => {
+		const source = '{{ a }}|{{ none }}|{{ unknown }}|{{ none is defined ? 1 : 0 }}{{ unknown is defined ? 1 : 0 }}|{{ unknown|default("d") }}|{{ _self }}|{{ _charset }}|{{ _context.a }}';
+		expect(await render({ 't.twig': source }, { a: 'x', none: null })).toBe('x|||10|d|t.twig|UTF-8|x');
+	});
+
+	it('still reports unknown variables in strict mode', async () => {
+		await expect(render({ 't.twig': '{{ unknown }}' }, {}, true)).rejects.toThrow('Variable "unknown" does not exist');
 	});
 });

@@ -617,11 +617,7 @@ export interface UniqueConditionOptions {
 
 /** bin2hex() of a byte string (one char per byte). */
 export function bin2hex(value: string): string {
-	let hex = '';
-	for (let index = 0; index < value.length; index++) {
-		hex += (value.codePointAt(index) as number & 0xFF).toString(16).padStart(2, '0');
-	}
-	return hex;
+	return Buffer.from(value, 'latin1').toString('hex');
 }
 
 /** mb_strlen() in UTF-8 of a byte string: valid sequences count once, stray bytes count one each. */

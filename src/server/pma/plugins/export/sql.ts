@@ -13,6 +13,7 @@ import { sprintf } from '../../../../lib/pma/sprintf.ts';
 import { bin2hex, getUniqueCondition, printableBitValue } from '../../../../lib/pma/sql/results.ts';
 import { extractColumnSpec } from '../../../../lib/pma/table-structure/column-spec.ts';
 import { localisedDate } from '../../../../lib/pma/util.ts';
+import { characterCount } from '../../../../lib/twig/php.ts';
 import { backquote } from '../../../../lib/twig/sanitize.ts';
 import {
 	Context,
@@ -760,7 +761,7 @@ export class ExportSql extends ExportPlugin {
 			const head = this.possibleCRLF() + this.exportComment() + this.exportComment(`VIEW ${formattedTableName}`) + this.exportComment('Data: None') + this.exportComment() + this.possibleCRLF();
 			return this.run.write(head);
 		}
-		const result = await dbi.tryQuery(sqlQuery);
+		const result = await dbi.tryStream(sqlQuery, this.run.out.rowBatch);
 		const error = dbi.getError();
 		if (error !== '') {
 			return this.run.write(this.exportComment(`${sprintf('Error reading data for table %s:', `${db}.${table}`)} ${error}`));
@@ -801,7 +802,7 @@ export class ExportSql extends ExportPlugin {
 		const maxSize = Number(this.run.globals.sql_max_query_size ?? 0) || 0;
 		let currentRow = 0;
 		let querySize = 0;
-		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
+		await this.eachRow(result, (row) => {
 			if (currentRow === 0) {
 				this.run.write(`${this.possibleCRLF()}${this.exportComment()}${this.exportComment(`Dumping data for table ${formattedTableName}`)}${this.exportComment()}${crlf}`);
 			}
@@ -816,24 +817,23 @@ export class ExportSql extends ExportPlugin {
 				const [condition] = getUniqueCondition(fieldsMeta, row, { isView: () => false, escapeString: value => dbi.escapeString(value) });
 				insertLine += ` WHERE ${condition}`;
 			} else if (extended) {
-				if (currentRow === 1) {
-					insertLine = `${schemaInsert}(${values.join(', ')})`;
-				} else {
-					insertLine = `(${values.join(', ')})`;
-					const lineSize = [...insertLine].length;
-					if (maxSize > 0 && querySize + lineSize > maxSize) {
-						this.run.write(`;${crlf}`);
-						querySize = 0;
-						currentRow = 1;
-						insertLine = schemaInsert + insertLine;
-					}
+				insertLine = `(${values.join(', ')})`;
+				const lineSize = characterCount(insertLine);
+				if (currentRow > 1 && maxSize > 0 && querySize + lineSize > maxSize) {
+					this.run.write(`;${crlf}`);
+					querySize = 0;
+					currentRow = 1;
 				}
-				querySize += [...insertLine].length;
+				if (currentRow === 1) {
+					insertLine = schemaInsert + insertLine;
+					querySize += characterCount(schemaInsert);
+				}
+				querySize += lineSize;
 			} else {
 				insertLine = `${schemaInsert}(${values.join(', ')})`;
 			}
 			this.run.write((currentRow === 1 ? '' : separator + crlf) + insertLine);
-		}
+		});
 		if (currentRow > 0) {
 			this.run.write(`;${crlf}`);
 		}

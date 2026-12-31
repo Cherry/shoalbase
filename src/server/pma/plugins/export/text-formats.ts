@@ -77,7 +77,7 @@ export class ExportCsv extends ExportPlugin {
 
 	async exportData(db: string, table: string, sqlQuery: string, aliases: ExportAliases): Promise<boolean> {
 		const { run, what } = this;
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, run.out.rowBatch);
 		if (run.flag('csv_columns')) {
 			let header = '';
 			for (const name of result.getFieldNames()) {
@@ -90,7 +90,7 @@ export class ExportCsv extends ExportPlugin {
 		const nullText = run.str(`${what}_null`);
 		const removeCrlf = run.flag(`${what}_removeCRLF`);
 		const fieldsMeta = result.getFieldsMeta();
-		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
+		await this.eachRow(result, (row) => {
 			const cells = row.map((cell, index) => {
 				if (cell === null) {
 					return nullText;
@@ -108,7 +108,7 @@ export class ExportCsv extends ExportPlugin {
 				return this.enclose(value);
 			});
 			run.write(cells.join(this.separator) + this.terminated);
-		}
+		});
 		return true;
 	}
 }
@@ -119,21 +119,11 @@ export class ExportExcel extends ExportCsv {
 
 /** PHP's json_encode() with JSON_PRETTY_PRINT and JSON_UNESCAPED_UNICODE as the plugin options ask. */
 function jsonEncode(value: unknown, pretty: boolean, unicode: boolean): string {
-	let encoded = '';
-	for (const character of JSON.stringify(value, null, pretty ? 4 : undefined)) {
-		const codePoint = character.codePointAt(0) as number;
-		if (character === '/') {
-			encoded += String.raw`\/`;
-		} else if (codePoint < 0x80 || (unicode && codePoint !== 0x20_28 && codePoint !== 0x20_29)) {
-			encoded += character;
-		} else if (codePoint < 0x1_00_00) {
-			encoded += String.raw`\u${codePoint.toString(16).padStart(4, '0')}`;
-		} else {
-			const offset = codePoint - 0x1_00_00;
-			encoded += String.raw`\u${(0xD8_00 + Math.floor(offset / 0x4_00)).toString(16)}\u${(0xDC_00 + (offset % 0x4_00)).toString(16)}`;
-		}
-	}
-	return encoded;
+	// eslint-disable-next-line unicorn/prefer-unicode-code-point-escapes -- without the u flag these match UTF-16 units, which is how JSON escapes characters above U+FFFF.
+	const escaped = unicode ? /[\u2028\u2029]/g : /[\u0080-\uFFFF]/g;
+	return JSON.stringify(value, null, pretty ? 4 : undefined)
+		.replaceAll('/', String.raw`\/`)
+		.replaceAll(escaped, unit => String.raw`\u${(unit.codePointAt(0) as number).toString(16).padStart(4, '0')}`);
 }
 
 // PHP arrays with keys 0..n-1 in order encode as JSON lists.
@@ -156,7 +146,7 @@ export class ExportJson extends ExportPlugin {
 		const { crlf, run } = this;
 		const [header, footer] = buffer.split('"@@DATA@@"', 2);
 		run.write(`${header}${crlf}[${crlf}`);
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, run.out.rowBatch);
 		const fieldsMeta = result.getFieldsMeta();
 		const columns = fieldsMeta.map((field) => {
 			let name = field.name;
@@ -166,7 +156,7 @@ export class ExportJson extends ExportPlugin {
 			return stripslashes(name);
 		});
 		let count = 0;
-		for (let record = result.fetchRow(); record !== null; record = result.fetchRow()) {
+		await this.eachRow(result, (record) => {
 			count++;
 			if (count > 1) {
 				run.write(`,${crlf}`);
@@ -182,7 +172,7 @@ export class ExportJson extends ExportPlugin {
 				data.set(columns[index], value);
 			}
 			run.write(this.encode(jsonValue(data)));
-		}
+		});
 		return run.write(`${crlf}]${crlf}${footer}${crlf}`);
 	}
 
@@ -234,11 +224,11 @@ export class ExportYaml extends ExportPlugin {
 	async exportData(db: string, table: string, sqlQuery: string, aliases: ExportAliases): Promise<boolean> {
 		const { crlf } = this;
 		const [dbAlias, tableAlias] = this.initAlias(aliases, db, table);
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, this.run.out.rowBatch);
 		const fieldsMeta = result.getFieldsMeta();
 		const columns = fieldsMeta.map(field => stripslashes(this.columnAlias(aliases, db, table, field.name)));
 		let count = 0;
-		for (let record = result.fetchRow(); record !== null; record = result.fetchRow()) {
+		await this.eachRow(result, (record) => {
 			count++;
 			let buffer = count === 1 ? `# ${dbAlias}.${tableAlias}${crlf}-${crlf}` : `-${crlf}`;
 			for (const [index, value] of record.entries()) {
@@ -256,7 +246,7 @@ export class ExportYaml extends ExportPlugin {
 				buffer += `  ${columns[index]}: "${escaped}"${crlf}`;
 			}
 			this.run.write(buffer);
-		}
+		});
 		return true;
 	}
 }
@@ -290,7 +280,7 @@ export class ExportPhparray extends ExportPlugin {
 	async exportData(db: string, table: string, sqlQuery: string, aliases: ExportAliases): Promise<boolean> {
 		const { crlf } = this;
 		const [dbAlias, tableAlias] = this.initAlias(aliases, db, table);
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, this.run.out.rowBatch);
 		const columns = result.getFieldNames().map(name => stripslashes(this.columnAlias(aliases, db, table, name)));
 		const fieldsMeta = result.getFieldsMeta();
 		let tableFixed = table;
@@ -303,12 +293,12 @@ export class ExportPhparray extends ExportPlugin {
 		}
 		this.run.write(`${crlf}/* ${this.commentString(backquote(dbAlias))}.${this.commentString(backquote(tableAlias))} */${crlf}$${tableFixed} = array(`);
 		let count = 0;
-		for (let record = result.fetchRow(); record !== null; record = result.fetchRow()) {
+		await this.eachRow(result, (record) => {
 			count++;
 			let buffer = count === 1 ? `${crlf}  array(` : `,${crlf}  array(`;
 			buffer += columns.map((column, index) => `${varExport(column)} => ${varExport(record[index] === null ? null : rawValue(record[index], fieldsMeta[index]))}`).join(',');
 			this.run.write(`${buffer})`);
-		}
+		});
 		return this.run.write(`${crlf});${crlf}`);
 	}
 }
@@ -427,18 +417,18 @@ export class ExportXml extends ExportPlugin {
 		if (!this.run.flag('xml_export_contents')) {
 			return true;
 		}
-		const result = await this.dbi.query(sqlQuery);
+		const result = await this.dbi.stream(sqlQuery, this.run.out.rowBatch);
 		const columns = result.getFieldNames().map(name => stripslashes(name));
 		const fieldsMeta = result.getFieldsMeta();
 		this.run.write(`        <!-- Table ${htmlspecialchars(tableAlias)} -->${crlf}`);
-		for (let record = result.fetchRow(); record !== null; record = result.fetchRow()) {
+		await this.eachRow(result, (record) => {
 			let buffer = `        <table name="${htmlspecialchars(tableAlias)}">${crlf}`;
 			for (const [index, column] of columns.entries()) {
 				const name = this.columnAlias(aliases, db, table, column);
 				buffer += `            <column name="${htmlspecialchars(name)}">${htmlspecialchars(xmlValue(record[index], fieldsMeta[index]))}</column>${crlf}`;
 			}
 			this.run.write(`${buffer}        </table>${crlf}`);
-		}
+		});
 		return true;
 	}
 }

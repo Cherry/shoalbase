@@ -1,9 +1,17 @@
 // Port of Controllers\Export\ExportController and the Export class: runs one export and sends it as a file or as text.
+import { waitUntil } from 'cloudflare:workers';
+
 import { exportPluginParam, stringParam } from './common.ts';
 import { databaseExportPage, serverExportPage, tableExportPage } from './export-page.ts';
 import { noCacheHeaders } from '../../../../lib/pma/ajax-response.ts';
 import { encodeOutput } from '../../../../lib/pma/export-import/bytes.ts';
-import { createZip, gzencode, separateFileNames } from '../../../../lib/pma/export-import/compress.ts';
+import {
+	SingleFileStream,
+	ZipFileStream,
+	createZip,
+	gzencode,
+	separateFileNames,
+} from '../../../../lib/pma/export-import/compress.ts';
 import { getExportPlugin } from '../../../../lib/pma/export-import/export-plugins.ts';
 import {
 	expandUserString,
@@ -437,6 +445,9 @@ async function exportDatabase(run: ExportRun, plugin: ExportPlugin, db: string, 
 		await dbi.getTablesFull(db, tables);
 	}
 	for (const table of tables) {
+		if (separateFiles === 'database') {
+			out.nextObject = `table_${table}`;
+		}
 		const isView = await Table.get(context, table, db).isView();
 		if (isView) {
 			views.push(table);
@@ -478,6 +489,10 @@ async function exportDatabase(run: ExportRun, plugin: ExportPlugin, db: string, 
 		if (separateFiles === 'database') {
 			out.saveObjectInBuffer(`table_${table}`, true);
 		}
+		await out.drain();
+	}
+	if (separateFiles === 'database') {
+		out.nextObject = '';
 	}
 	if (run.has('sql_create_view')) {
 		for (const view of views) {
@@ -578,6 +593,24 @@ async function showPage(context: PmaContext, exportType: string, message?: Messa
 	return tableExportPage(context, { message });
 }
 
+/** Runs `task` with the tables locked when the form asks for it. */
+async function withLock(run: ExportRun, tables: string[], task: () => Promise<void>): Promise<void> {
+	const { db, dbi } = run.context;
+	if (!run.has('lock_tables')) {
+		await task();
+		return;
+	}
+	await dbi.tryQuery(`LOCK TABLES ${tables.map(name => `${backquote(db)}.${backquote(name)} READ`).join(', ')}`);
+	run.out.holdsLocks = true;
+	try {
+		await task();
+	} finally {
+		run.out.holdsLocks = false;
+		// A cancelled export has dropped its connection, which released the locks already.
+		await dbi.tryQuery('UNLOCK TABLES').catch(() => {});
+	}
+}
+
 /** The try block of ExportController::__invoke(): header, the export for the type, footer. */
 async function runExport(run: ExportRun, plugin: ExportPlugin, what: string, exportType: string, tables: string[], aliases: ExportAliases, separateFiles: string, sqlQuery: string): Promise<void> {
 	const { context, globals } = run;
@@ -610,6 +643,9 @@ async function runExport(run: ExportRun, plugin: ExportPlugin, what: string, exp
 				continue;
 			}
 			const dbTables = await dbi.getTables(current);
+			if (separateFiles === 'server') {
+				run.out.nextObject = current;
+			}
 			await exportDatabase(run, plugin, current, dbTables, whatStrucOrData, dbTables, dbTables, exportType, options, aliases, separateFiles === 'database' ? separateFiles : '');
 			if (separateFiles === 'server') {
 				run.out.saveObjectInBuffer(current);
@@ -622,35 +658,42 @@ async function runExport(run: ExportRun, plugin: ExportPlugin, what: string, exp
 			tableStructure = tables;
 			tableData = tables;
 		}
-		const lock = run.has('lock_tables');
-		if (lock) {
-			await dbi.tryQuery(`LOCK TABLES ${tables.map(name => `${backquote(db)}.${backquote(name)} READ`).join(', ')}`);
-		}
-		try {
-			await exportDatabase(run, plugin, db, tables, whatStrucOrData, tableStructure, tableData, exportType, options, aliases, separateFiles);
-		} finally {
-			if (lock) {
-				await dbi.tryQuery('UNLOCK TABLES');
-			}
-		}
+		await withLock(run, tables, () => exportDatabase(run, plugin, db, tables, whatStrucOrData, tableStructure, tableData, exportType, options, aliases, separateFiles));
 	} else if (exportType === 'raw') {
 		if (!await plugin.exportRawQuery(db, sqlQuery)) {
 			run.context.response.globals.message = Message.error('Exporting a raw query is not supported for this export method.');
 		}
 	} else {
-		const lock = run.has('lock_tables');
-		if (lock) {
-			await dbi.tryQuery(`LOCK TABLES ${backquote(db)}.${backquote(table)} READ`);
-		}
-		try {
-			await exportTable(run, plugin, db, table, whatStrucOrData, exportType, options, sqlQuery, aliases);
-		} finally {
-			if (lock) {
-				await dbi.tryQuery('UNLOCK TABLES');
-			}
-		}
+		await withLock(run, [table], () => exportTable(run, plugin, db, table, whatStrucOrData, exportType, options, sqlQuery, aliases));
 	}
+	run.out.nextObject = '';
 	await plugin.exportFooter();
+}
+
+/** The error page PHP prints after what was already echoed; null for errors that upstream does not print into the file. */
+function exportErrorHtml(context: PmaContext, error: unknown, printHead: boolean): string | null {
+	if (error instanceof PhpError) {
+		// ErrorHandler::handleException(): the bare error page.
+		const box = `<div class="alert alert-danger" role="alert"><img src="themes/dot.gif" title="" alt="" class="icon ic_s_error"> ${error.errorClass}</div>`;
+		const head = printHead ? `<html><head><title>Internal error: ${error.errorClass}</title></head>\n` : '';
+		return `${head}${box}</body></html>`;
+	}
+	if (error instanceof DbiQueryError) {
+		return mysqlDieMessage(context, error.formatted, error.query);
+	}
+	return null;
+}
+
+/** Ends a file whose first part the browser already has. A failed download shows that a backup is incomplete, unlike an error page at its end. */
+async function completeStream(out: ExportOutput, finished: Promise<void>): Promise<void> {
+	try {
+		await finished;
+	} catch (error) {
+		console.error('Export failed after its download had started', error);
+		await out.abort(error);
+		return;
+	}
+	await out.finish();
 }
 
 const exportController: Controller = async (context) => {
@@ -700,7 +743,17 @@ const exportController: Controller = async (context) => {
 		}
 	}
 	globals.asfile = asfile;
-	const out = new ExportOutput(bufferNeeded, asfile);
+	let filename = '';
+	const zipEntryNames = (keys: string[]): string[] => {
+		const name = filename.slice(0, -4);
+		return separateFiles === '' ? [name] : separateFileNames(name, keys);
+	};
+	const out = new ExportOutput(bufferNeeded, asfile, separateFiles !== '', () => {
+		if (compression === 'zip') {
+			return new ZipFileStream(new Date(), key => zipEntryNames([key])[0]);
+		}
+		return new SingleFileStream(compression === 'gzip');
+	});
 	// PHP_EOL, which is also what the SQL plugin asks for.
 	const run = new ExportRun(context, globals, out, '\n', pluginInfo.properties);
 	const plugin = createExportPlugin(what.toLowerCase(), run);
@@ -730,7 +783,6 @@ const exportController: Controller = async (context) => {
 	}
 
 	const { extension, mimeType } = pluginInfo.properties;
-	let filename = '';
 	let mediaType = '';
 	if (asfile) {
 		[filename, mediaType] = filenameAndMimetype(context, exportType, !phpEmpty(globals.remember_template), extension, mimeType, compression, stringParam(globals.filename_template) ?? '');
@@ -749,19 +801,20 @@ const exportController: Controller = async (context) => {
 		page = displayedExportHeader(context, exportType);
 	}
 
+	const finished = runExport(run, plugin, what.toLowerCase(), exportType, tables, aliases, separateFiles, sqlQuery);
 	try {
-		await runExport(run, plugin, what.toLowerCase(), exportType, tables, aliases, separateFiles, sqlQuery);
+		const streamed = await Promise.race([finished, out.streamed]);
+		if (streamed) {
+			waitUntil(completeStream(out, finished).catch(() => {
+				// The browser cancelled the download.
+			}));
+			const rendered = await response.response();
+			return new Response(streamed, { status: rendered.status, headers: rendered.headers });
+		}
 	} catch (error) {
-		let errorHtml: string;
-		if (error instanceof PhpError) {
-			// ErrorHandler::handleException(): the bare error page.
-			const box = `<div class="alert alert-danger" role="alert"><img src="themes/dot.gif" title="" alt="" class="icon ic_s_error"> ${error.errorClass}</div>`;
-			// The page head is only printed when nothing was output before the error.
-			const head = out.echoed.length === 0 || bufferNeeded ? `<html><head><title>Internal error: ${error.errorClass}</title></head>\n` : '';
-			errorHtml = `${head}${box}</body></html>`;
-		} else if (error instanceof DbiQueryError) {
-			errorHtml = mysqlDieMessage(context, error.formatted, error.query);
-		} else {
+		// The page head is only printed when nothing was output before the error.
+		const errorHtml = exportErrorHtml(context, error, out.echoed.length === 0 || bufferNeeded);
+		if (errorHtml === null) {
 			throw error;
 		}
 		// PHP prints the error after what was already echoed; a compressed dump still in its buffer is lost.
@@ -771,7 +824,7 @@ const exportController: Controller = async (context) => {
 		}
 		const rendered = await response.response();
 		const echoed = bufferNeeded ? '' : out.echoed.join('');
-		return new Response(encodeOutput(echoed + errorHtml) as Uint8Array<ArrayBuffer>, { status: rendered.status, headers: rendered.headers });
+		return new Response(encodeOutput(echoed + errorHtml), { status: rendered.status, headers: rendered.headers });
 	}
 
 	if (page !== null) {
@@ -780,10 +833,9 @@ const exportController: Controller = async (context) => {
 	}
 	let body: Uint8Array = encodeOutput(out.echoed.join(''));
 	if (compression === 'zip') {
-		const entries = separateFiles === ''
-			? [[filename.slice(0, -4), encodeOutput(out.dumpBuffer)] as [string, Uint8Array]]
-			: separateFileNames(filename.slice(0, -4), out.dumpBufferObjects.keys().toArray()).map((name, index): [string, Uint8Array] => [name, encodeOutput(out.dumpBufferObjects.values().toArray()[index])]);
-		body = createZip(entries, new Date());
+		const parts = separateFiles === '' ? [out.dumpBuffer] : out.dumpBufferObjects.values().toArray();
+		const names = zipEntryNames(out.dumpBufferObjects.keys().toArray());
+		body = createZip(names.map((name, index): [string, Uint8Array] => [name, encodeOutput(parts[index])]), new Date());
 	} else if (compression === 'gzip') {
 		body = gzencode(encodeOutput(out.dumpBuffer));
 	}

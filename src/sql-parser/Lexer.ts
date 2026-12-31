@@ -279,9 +279,11 @@ export class Lexer extends Core<LexerException> {
 			}
 
 			token += this.at(this.last);
+			if (this.last + 1 !== this.len && !Context.isSeparator(this.at(this.last + 1))) {
+				continue;
+			}
 			const flags = Context.isKeyword(token);
-
-			if ((this.last + 1 !== this.len && !Context.isSeparator(this.at(this.last + 1))) || !flags) {
+			if (!flags) {
 				continue;
 			}
 

@@ -1,14 +1,17 @@
 // Port of Controllers\Import\ImportController: runs an uploaded file or the SQL query box through an import plugin.
 import { fatalError, missingParameters } from './export.ts';
-import { MAX_UPLOAD_SIZE, UPLOAD_HANDLER } from './import-page.ts';
+import { UPLOAD_HANDLER } from './import-page.ts';
 import { finishedUpload } from './import-status.ts';
+import { BrokenBodyError, type StreamedFile, UploadedFile } from '../../../../lib/multipart.ts';
 import { unQuote } from '../../../../lib/pma/database/routines.ts';
 import { bunzip2 } from '../../../../lib/pma/export-import/bzip2.ts';
+import { DamagedFileError, ImportFileError } from '../../../../lib/pma/export-import/import-errors.ts';
 import {
+	type Compression,
 	decodeImport,
-	detectCompression,
 	gunzip,
-	zipContents,
+	sniffCompression,
+	unzip,
 } from '../../../../lib/pma/export-import/import-file.ts';
 import { Message } from '../../../../lib/pma/message.ts';
 import { isNumericString } from '../../../../lib/pma/php-compare.ts';
@@ -55,6 +58,8 @@ const isEmpty = (value: unknown): boolean => ([undefined, null, '', '0', false] 
 export interface ImportMessage {
 	message: string | null;
 	go_back_url: string | null;
+	/** The UPLOAD_IDENTIFIER of the import the message is about. */
+	upload_id?: unknown;
 }
 
 function importMessage(context: PmaContext): ImportMessage {
@@ -85,23 +90,6 @@ function storeMessage(context: PmaContext, html: string, shorter: () => string):
 	if (!sessionFits(context)) {
 		message.message = shorter();
 	}
-}
-
-/** What PHP prints when the whole request is over post_max_size: a startup warning, then the session start failure page. */
-function postTooLargePage(length: number): Response {
-	const body = `<br />\n<b>Warning</b>:  POST Content-Length of ${length} bytes exceeds the limit of ${MAX_UPLOAD_SIZE} bytes in <b>Unknown</b> on line <b>0</b><br />\n`
-		+ '<!DOCTYPE HTML>\n<html lang="en" dir="ltr">\n<head>\n    <link rel="icon" href="favicon.ico" type="image/x-icon">\n'
-		+ '    <link rel="shortcut icon" href="favicon.ico" type="image/x-icon">\n    <title>phpMyAdmin</title>\n    <meta charset="utf-8">\n'
-		+ '    <style type="text/css">\n        html {\n            padding: 0;\n            margin: 0;\n        }\n        body  {\n'
-		+ '            font-family: sans-serif;\n            font-size: small;\n            color: #000000;\n            background-color: #F5F5F5;\n'
-		+ '            margin: 1em;\n        }\n        h1 {\n            margin: 0;\n            padding: 0.3em;\n            font-size: 1.4em;\n'
-		+ '            font-weight: bold;\n            color: #ffffff;\n            background-color: #ff0000;\n        }\n        p {\n'
-		+ '            margin: 0;\n            padding: 0.5em;\n            border: 0.1em solid red;\n            background-color: #ffeeee;\n        }\n'
-		+ '    </style>\n</head>\n<body>\n<h1>phpMyAdmin - Error</h1>\n'
-		+ '<p>Error during session start; please check your PHP and/or webserver log file and configure your PHP installation properly. '
-		+ 'Also ensure that cookies are enabled in your browser.<br><br>session_start(): Session cannot be started after headers have already been sent'
-		+ '<br><br>Cannot modify header information - headers already sent</p>\n</body>\n</html>\n';
-	return new Response(body, { status: 200, headers: { 'Content-Type': 'text/html; charset=UTF-8' } });
 }
 
 /** Import::isTableTransactional(). */
@@ -201,30 +189,30 @@ function applyParameters(context: PmaContext, sqlQuery: string): string {
 	return query;
 }
 
-/** File::open() on the upload: the decompressed bytes, or the error message to show. */
-async function openUpload(context: PmaContext, bytes: Uint8Array): Promise<Uint8Array | Message | 'ValueError'> {
-	const compression = detectCompression(bytes);
+interface OpenedUpload {
+	compression: Compression;
+	/** The decompressed content. */
+	chunks: AsyncGenerator<Uint8Array>;
+	archive: Uint8Array | null;
+}
+
+/** File::open() on the upload. */
+async function openUpload(context: PmaContext, file: StreamedFile | UploadedFile): Promise<OpenedUpload> {
+	const { compression, chunks } = await sniffCompression(file.chunks());
 	const { config } = context;
+	if (compression === 'none') {
+		return { compression, chunks, archive: null };
+	}
 	if (compression === 'application/gzip' && config.GZipDump) {
-		return gunzip(bytes);
+		return { compression, chunks: gunzip(chunks), archive: null };
 	}
 	if (compression === 'application/zip' && config.ZipDump) {
-		const result = await zipContents(bytes);
-		if (result.unreadable) {
-			return 'ValueError';
-		}
-		if (result.error !== '') {
-			return Message.rawError(result.error);
-		}
-		return result.data;
-	}
-	if (compression === 'none') {
-		return bytes;
+		return { compression, ...await unzip(chunks) };
 	}
 	if (compression === 'application/bzip2' && config.BZipDump) {
-		return bunzip2(bytes);
+		return { compression, chunks: bunzip2(chunks), archive: null };
 	}
-	return Message.error(`You attempted to load file with unsupported compression (${compression}). Either support for it is not implemented or disabled by your configuration.`);
+	throw new ImportFileError(`You attempted to load file with unsupported compression (${compression}). Either support for it is not implemented or disabled by your configuration.`);
 }
 
 /** ErrorHandler::handleException() for a PHP ValueError: the bare page, with the session's cache headers. */
@@ -276,12 +264,8 @@ function importMysqlDie(context: PmaContext, serverMessage: string, sqlQuery: st
 	return html;
 }
 
-const importController: Controller = async (context) => {
+const runImport: Controller = async (context) => {
 	const { request, response, dbi, config } = context;
-	const length = Number(context.astro?.request.headers.get('content-length') ?? 0);
-	if (request.method === 'POST' && length > MAX_UPLOAD_SIZE) {
-		return postTooLargePage(length);
-	}
 	if (request.query.console_bookmark_refresh !== undefined) {
 		// Console::getBookmarkContent() is empty without the bookmark feature.
 		response.addJSON('console_message_bookmark', '');
@@ -304,6 +288,7 @@ const importController: Controller = async (context) => {
 	const message = importMessage(context);
 	message.message = null;
 	message.go_back_url = null;
+	message.upload_id = post.UPLOAD_IDENTIFIER;
 	context.session.data.is_multi_query ??= false;
 	recordFinishedUpload(context);
 
@@ -391,7 +376,8 @@ const importController: Controller = async (context) => {
 	// Import::__construct() loads the privileges.
 	await dbi.getUserPrivileges();
 
-	const file = context.files.import_file;
+	const file = context.upload ?? context.files.import_file;
+	const isTooLarge = file instanceof UploadedFile && file.isTruncated;
 	let source: ImportSource | null = null;
 	const error = false;
 	let runQueryEnabled = true;
@@ -404,17 +390,10 @@ const importController: Controller = async (context) => {
 	const conversion = charsetOfFile !== null && charsetOfFile !== 'utf-8' && config.AvailableCharsets.includes(charsetOfFile);
 	let compression = 'none';
 	// A form submitted without a file still sends the field, with an empty file name.
-	if (file !== undefined && file.name !== '' && !error) {
-		const raw = new Uint8Array(await file.arrayBuffer());
-		const opened = await openUpload(context, raw);
-		if (opened === 'ValueError') {
-			return valueErrorPage(context);
-		}
-		if (opened instanceof Message) {
-			return importError(context, opened, false);
-		}
-		source = { bytes: opened, raw, text: decodeImport(opened, conversion ? charsetOfFile : null) };
-		compression = detectCompression(raw);
+	if (file !== undefined && file.name !== '' && !isTooLarge && !error) {
+		const opened = await openUpload(context, file);
+		source = { bytes: opened.chunks, archive: opened.archive, text: decodeImport(opened.chunks, conversion ? charsetOfFile : null) };
+		compression = opened.compression;
 	} else if (!error && isEmpty(importText)) {
 		return importError(context, Message.error('No data was received to import. Either no file name was submitted, or the file size exceeded the maximum size permitted by your PHP configuration. See [doc@faq1-16]FAQ 1.16[/doc].'));
 	}
@@ -590,6 +569,19 @@ const importController: Controller = async (context) => {
 	return response.response();
 };
 
+const importController: Controller = async (context) => {
+	try {
+		return await runImport(context);
+	} catch (error) {
+		if (error instanceof ImportFileError) {
+			return importError(context, Message.rawError(error.message), false);
+		}
+		if (error instanceof BrokenBodyError) {
+			return importError(context, Message.rawError(new DamagedFileError().message), false);
+		}
+		throw error;
+	}
+};
 
 export const controllers: Record<string, Controller> = {
 	'Import/ImportController': importController,

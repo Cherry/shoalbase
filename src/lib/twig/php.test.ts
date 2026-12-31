@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+	characterCount,
 	htmlspecialchars,
 	httpBuildQuery,
 	phpConcat,
@@ -46,6 +47,13 @@ describe('phpTrim', () => {
 		expect(phpTrim('\n\t  Log in \r\0\v')).toBe('Log in');
 		const nbsp = String.fromCodePoint(0xA0);
 		expect(phpTrim(`${nbsp}x${nbsp}`)).toBe(`${nbsp}x${nbsp}`);
+	});
+});
+
+describe('characterCount', () => {
+	it('counts characters outside the basic plane once', () => {
+		expect(characterCount('aé\u{1F600}')).toBe(3);
+		expect(characterCount('aé')).toBe(2);
 	});
 });
 

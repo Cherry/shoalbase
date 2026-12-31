@@ -38,6 +38,9 @@ export interface SelectedServer {
 	user?: string;
 }
 
+// Parsing this for every request is much cheaper in workerd than structuredClone().
+const configDefaultsJson = JSON.stringify(configDefaults);
+
 /** $GLOBALS['cfg'] for a request on the given server; production never sets a port, so it stays ''. */
 export function createConfig(server: SelectedServer): PmaConfig {
 	const selected: ServerSettings = {
@@ -49,7 +52,7 @@ export function createConfig(server: SelectedServer): PmaConfig {
 	if (server.user !== undefined) {
 		selected.user = server.user;
 	}
-	return { ...structuredClone(configDefaults), ...productionOverrides, Server: selected };
+	return { ...(JSON.parse(configDefaultsJson) as typeof configDefaults), ...productionOverrides, Server: selected };
 }
 
 /** The $cfg keys the page shell reads, taken from the effective config. */

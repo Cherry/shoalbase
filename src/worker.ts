@@ -1,6 +1,7 @@
-// The Worker entry: Astro renders every request, and the session Durable Object class is exported for the PMA_SESSIONS binding.
+// The Worker entry: Astro renders every request, and the Durable Object classes are exported for their bindings in wrangler.jsonc.
 import { handle } from '@astrojs/cloudflare/handler';
 
+export { LoginLimiter } from '~/server/login-limiter';
 export { PmaSessionObject } from '~/server/session-object';
 
 export default {

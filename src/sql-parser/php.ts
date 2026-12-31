@@ -12,8 +12,14 @@ export function phpStr(value: unknown): string {
 	return phpString(value);
 }
 
+const NON_ASCII = /[\u{80}-\u{10FFFF}]/u;
+
 /** PHP 8 strtoupper() is locale-insensitive and only maps ASCII letters. */
 export function strtoupper(value: string): string {
+	// The lexer calls this for every character of a word, and the built-in is far faster.
+	if (!NON_ASCII.test(value)) {
+		return value.toUpperCase();
+	}
 	return value.replaceAll(/[a-z]+/g, match => match.toUpperCase());
 }
 

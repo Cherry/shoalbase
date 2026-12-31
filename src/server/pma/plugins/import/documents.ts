@@ -25,15 +25,6 @@ import type { ImportPlugin, ImportRun } from './engine.ts';
 
 const MALFORMED = 'The XML file specified was either malformed or incomplete. Please correct the issue and try again.';
 
-/** The whole input, which these plugins read before parsing. */
-function readAll(run: ImportRun): string {
-	let buffer = '';
-	for (let data = run.getNextChunk(); data !== true; data = run.getNextChunk()) {
-		buffer += data;
-	}
-	return buffer;
-}
-
 /** ImportPlugin::getDbnameAndOptions() followed by Import::buildSql(). */
 async function buildInDatabase(run: ImportRun, defaultDb: string, tables: ImportTable[], analyses: TableAnalysis[] | null, create: string[] | null): Promise<void> {
 	const current = run.context.db;
@@ -146,7 +137,7 @@ export class ImportOds implements ImportPlugin {
 	}
 
 	async doImport(run: ImportRun): Promise<void> {
-		const xml = parseXml(readAll(run));
+		const xml = parseXml(await run.readText());
 		let sheets: XmlElement[] = [];
 		if (xml === null) {
 			run.message = Message.error(MALFORMED);
@@ -176,7 +167,7 @@ export class ImportXml implements ImportPlugin {
 	}
 
 	async doImport(run: ImportRun): Promise<void> {
-		const xml = parseXml(readAll(run));
+		const xml = parseXml(await run.readText());
 		if (xml === null) {
 			this.malformed(run);
 			return;
@@ -242,7 +233,7 @@ export class ImportXml implements ImportPlugin {
 export class ImportMediawiki implements ImportPlugin {
 	async doImport(run: ImportRun): Promise<void> {
 		const { context } = run;
-		const parsed = parseMediawiki(readAll(run));
+		const parsed = parseMediawiki(await run.readText());
 		const analyze = run.options.importType !== 'table';
 		for (const found of parsed.tables) {
 			if (analyze) {
