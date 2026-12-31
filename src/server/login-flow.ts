@@ -1,4 +1,4 @@
-import { env } from 'cloudflare:workers';
+import { env, waitUntil } from 'cloudflare:workers';
 
 import type { SessionAccess } from '~/lib/session-access';
 
@@ -85,17 +85,21 @@ export const attemptLogin = async (cookies: PhpCookies, form: { username: string
 	if (wait > 0) {
 		return { status: 'failed', form: { servers, selectedServer, defaultUser: form.username, alertMessage: loginLimitMessage(wait), driverError: '', retryAfterSeconds: wait } };
 	}
+	// Not awaited, since a failure here must neither refuse a correct password nor hide the connection error.
+	const forgive = (): void => waitUntil(limiter.forgive().catch((error: unknown) => {
+		console.error('A login attempt that was no wrong guess still counts against the limit.', error);
+	}));
 	try {
 		const connection = await connectFromWorker({ host: server.host, port: server.port, user: form.username, password: form.password, ssl: server.ssl, pin: server.pin });
 		await connection.end();
 	} catch (error) {
 		// A server that is unreachable or out of connections says nothing about the password, so it must not lock its users out.
 		if ((error as { sqlState?: string; }).sqlState !== ACCESS_DENIED) {
-			await limiter.forgive();
+			forgive();
 		}
 		return failed(CANNOT_LOG_IN_MESSAGE, connectionErrorMessage(error));
 	}
-	await limiter.forgive();
+	forgive();
 	await createLoginSession(cookies, selectedServer, form.username, form.password, form.access);
 	return { status: 'signed-in', server: selectedServer };
 };

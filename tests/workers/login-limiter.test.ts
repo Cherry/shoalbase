@@ -51,6 +51,14 @@ describe('LoginLimiter', () => {
 		expect(await limiter.begin()).toBeGreaterThan(0);
 	});
 
+	it('tries again later when the alarm comes before the window ends', async () => {
+		const limiter = freshLimiter();
+		await limiter.begin();
+		vi.setSystemTime(T0 + LOGIN_WINDOW_MS - 5);
+		expect(await runDurableObjectAlarm(limiter)).toBe(true);
+		expect(await runInDurableObject(limiter, (_instance, state) => state.storage.getAlarm())).toBe(T0 + LOGIN_WINDOW_MS);
+	});
+
 	it('starts over when the window ends, and then deletes its storage', async () => {
 		const limiter = freshLimiter();
 		await Promise.all(Array.from({ length: MAX_FAILED_LOGINS }, () => limiter.begin()));

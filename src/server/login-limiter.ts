@@ -41,8 +41,12 @@ export class LoginLimiter extends DurableObject<Env> {
 	}
 
 	async alarm(): Promise<void> {
-		if (this.currentWindow() === null) {
+		const current = this.currentWindow();
+		if (current === null) {
 			await this.ctx.storage.deleteAll();
+			return;
 		}
+		// The alarm came early or a new window has started; without another one the storage would never be deleted.
+		await this.ctx.storage.setAlarm(current.ends);
 	}
 }
