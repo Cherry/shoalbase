@@ -9,7 +9,7 @@ import {
 	stripslashes,
 } from './engine.ts';
 import { PHP_VERSION } from './sql.ts';
-import { bytesToString, escapeBinary, substituteInvalid } from '../../../../lib/pma/export-import/bytes.ts';
+import { escapeBinary, escapeBytes, substituteInvalid } from '../../../../lib/pma/export-import/bytes.ts';
 import { createZip } from '../../../../lib/pma/export-import/compress.ts';
 import { expandUserString } from '../../../../lib/pma/export-import/filename.ts';
 import { mysqlStrtotime, phpDate } from '../../../../lib/pma/export-import/strtotime.ts';
@@ -647,7 +647,7 @@ function openDocument(mime: string, content: string): string {
 	const encoder = new TextEncoder();
 	const files: [string, string][] = [['mimetype', mime], ['content.xml', content], ['meta.xml', meta], ['styles.xml', OPEN_DOCUMENT_STYLES], ['META-INF/manifest.xml', manifest]];
 	const zip = createZip(files.map(([name, data]) => [name, encoder.encode(data)]), now);
-	return escapeBinary(bytesToString(zip));
+	return escapeBytes(zip);
 }
 
 /** bin2hex() of a geometry value, which throws a TypeError on NULL under strict_types. */
