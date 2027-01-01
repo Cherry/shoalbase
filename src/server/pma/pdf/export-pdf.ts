@@ -1,6 +1,6 @@
 // Ports of Plugins\Export\Helpers\Pdf and Plugins\Export\ExportPdf: tables of query results, structures and triggers.
 import { PmaPdf } from './pma-pdf.ts';
-import { escapeBinary } from '../../../lib/pma/export-import/bytes.ts';
+import { escapeBytes } from '../../../lib/pma/export-import/bytes.ts';
 import { type FieldMetadata, FieldType } from '../../../lib/pma/field-metadata.ts';
 import { extractColumnSpec } from '../../../lib/pma/table-structure/column-spec.ts';
 import { phpString } from '../../../lib/twig/php.ts';
@@ -9,6 +9,7 @@ import {
 	type ExportAliases,
 	ExportPlugin,
 	PhpError,
+	STREAM_THRESHOLD,
 	type StructureOptions,
 	getTriggers,
 	isBinaryField,
@@ -23,6 +24,10 @@ class ReportPdf extends PmaPdf {
 	/** The `global $maxY` of Header(): the lowest column title so far, never reset. */
 	private maxY: number | null = null;
 	private readonly headerSet = new Set<number>();
+	/** Where the rows of the current table started, and where its next row goes. */
+	private firstRowPage = 0;
+	private firstRowY = 0;
+	private rowY = 0;
 	tableWidths = new Map<number, number>();
 	colTitles = new Map<number, string>();
 	colAlign = new Map<number, string>();
@@ -38,6 +43,27 @@ class ReportPdf extends PmaPdf {
 
 	private width(column: number): number {
 		return this.tableWidths.get(column) ?? 0;
+	}
+
+	/** The line above a row, or below the last one. */
+	private rowLine(): void {
+		let right = this.lMargin;
+		for (const width of this.tableWidths.values()) {
+			right += width;
+		}
+		this.line(this.lMargin, this.rowY, right, this.rowY);
+	}
+
+	/** The vertical lines of the table on one page, down to `bottom`. */
+	private columnLines(page: number, bottom: number): void {
+		this.page = page;
+		const top = page === this.firstRowPage ? this.firstRowY : this.tMargin;
+		let left = this.lMargin;
+		this.line(left, top, left, bottom);
+		for (const width of this.tableWidths.values()) {
+			left += width;
+			this.line(left, top, left, bottom);
+		}
 	}
 
 	protected override pageBreakY(): number {
@@ -88,68 +114,51 @@ class ReportPdf extends PmaPdf {
 		this.colAlign = new Map(columns.map(column => [column[0], column[3]]));
 	}
 
-	/** The row loop and border drawing that morepagestable(), getTableDef() and getTriggers() share; false is text TCPDF cannot read. */
-	writeRows(rows: Iterable<(string | false)[]>, lineHeight: number): void {
-		let left = this.lMargin;
-		const startHeight = this.dataY;
-		let height = startHeight;
+	/** One pass of the row loop that morepagestable(), getTableDef() and getTriggers() share; false is text TCPDF cannot read. */
+	writeRow(data: (string | false)[]): void {
 		const startPage = this.page;
-		let currentPage = this.page;
-		let fullWidth = 0;
-		for (const width of this.tableWidths.values()) {
-			fullWidth += width;
-		}
-		const tmpHeight = new Map<string, number>();
-		let maxPage = this.page;
-		let row = 0;
-		for (const data of rows) {
-			this.page = currentPage;
-			this.line(left, height, fullWidth + left, height);
-			for (const [column, text] of data.entries()) {
-				this.page = currentPage;
-				this.setXY(left, height);
-				const width = this.tableWidths.get(column);
-				if (width !== undefined && width > 0) {
-					if (text === false) {
-						// TCPDF drops text that is not valid UTF-8, so the cell writes nothing.
-						this.setY(this.y);
-					} else {
-						this.multiCell(width, lineHeight, text, this.colAlign.get(column) ?? '');
-					}
-					left += width;
+		let lastPage = startPage;
+		let left = this.lMargin;
+		const bottoms = new Map<number, number>();
+		this.rowLine();
+		for (const [column, text] of data.entries()) {
+			this.page = startPage;
+			this.setXY(left, this.rowY);
+			const width = this.tableWidths.get(column);
+			if (width !== undefined && width > 0) {
+				if (text === false) {
+					// TCPDF drops text that is not valid UTF-8, so the cell writes nothing.
+					this.setY(this.y);
+				} else {
+					this.multiCell(width, this.fontSizePt, text, this.colAlign.get(column) ?? '');
 				}
-				const key = `${row}-${this.page}`;
-				if ((tmpHeight.get(key) ?? 0) < this.y) {
-					tmpHeight.set(key, this.y);
-				}
-				maxPage = Math.max(maxPage, this.page);
-			}
-			height = tmpHeight.get(`${row}-${maxPage}`) ?? 0;
-			left = this.lMargin;
-			currentPage = maxPage;
-			row++;
-		}
-		this.page = maxPage;
-		this.line(left, height, fullWidth + left, height);
-		for (let page = startPage; page <= maxPage; page++) {
-			this.page = page;
-			left = this.lMargin;
-			const top = page === startPage ? startHeight : this.tMargin;
-			const bottom = page === maxPage ? height : this.pageHeight - this.bMargin;
-			this.line(left, top, left, bottom);
-			for (const width of this.tableWidths.values()) {
 				left += width;
-				this.line(left, top, left, bottom);
 			}
+			bottoms.set(this.page, Math.max(bottoms.get(this.page) ?? 0, this.y));
+			lastPage = Math.max(lastPage, this.page);
 		}
-		this.page = maxPage;
+		// Upstream draws these after the last row, but no later row reaches back to the pages that are full now.
+		for (let page = startPage; page < lastPage; page++) {
+			this.columnLines(page, this.pageHeight - this.bMargin);
+		}
+		this.page = lastPage;
+		this.rowY = bottoms.get(lastPage) ?? 0;
 	}
 
-	/** setY($tMargin), AddPage() and the 9pt font every table starts with. */
+	/** The line below the last row and the vertical lines beside the rows of the last page. */
+	endRows(): void {
+		this.rowLine();
+		this.columnLines(this.page, this.rowY);
+	}
+
+	/** setY($tMargin), AddPage() and the 9pt font every table starts with; its rows go below the column titles. */
 	newTablePage(): void {
 		this.setY(this.tMargin);
 		this.addPage();
 		this.setFont('', 9);
+		this.firstRowPage = this.page;
+		this.firstRowY = this.dataY;
+		this.rowY = this.dataY;
 	}
 }
 
@@ -159,7 +168,8 @@ function cellText(value: DbiValue | undefined, meta: FieldMetadata): string | fa
 		return 'NULL';
 	}
 	const text = phpString(value);
-	if (!isBinaryField(meta)) {
+	// Numbers and dates are binary too, but only high bytes can be invalid.
+	if (!isBinaryField(meta) || !/[\u{80}-\u{FF}]/u.test(text)) {
 		return text;
 	}
 	try {
@@ -167,76 +177,6 @@ function cellText(value: DbiValue | undefined, meta: FieldMetadata): string | fa
 	} catch {
 		return false;
 	}
-}
-
-/** Pdf::mysqlReport(): sizes the columns to the titles and data, then prints every row. */
-async function mysqlReport(context: PmaContext, pdf: ReportPdf, query: string, aliases: ExportAliases, db: string, table: string): Promise<void> {
-	const { dbi } = context;
-	const result = await dbi.query(query);
-	const fields = result.getFieldsMeta();
-	const numFields = result.numFields();
-	const availableWidth = pdf.pageWidth - pdf.lMargin - pdf.rMargin;
-	const startWidth = availableWidth / numFields;
-	let totalTitleWidth = 0;
-	const colFits = new Map<number, number>();
-	const titleWidth = new Map<number, number>();
-	const titles = new Map<number, string>();
-	const aligns = new Map<number, string>();
-	for (const [index, field] of fields.entries()) {
-		const name = aliases[db]?.tables?.[table]?.columns?.[field.name] || field.name;
-		const stringWidth = pdf.getStringWidth(name) + 6;
-		titleWidth.set(index, stringWidth);
-		totalTitleWidth += stringWidth;
-		if (stringWidth < startWidth) {
-			colFits.set(index, stringWidth);
-		}
-		aligns.set(index, field.isType(FieldType.INT) && !field.isType(FieldType.BLOB) ? 'R' : 'L');
-		// Binary blobs get no title and no width.
-		if (!field.isType(FieldType.BLOB) || !field.isBinary) {
-			titles.set(index, name);
-		}
-	}
-	const adjustingMode = totalTitleWidth > availableWidth;
-	if (!adjustingMode) {
-		for (const [key, width] of titleWidth) {
-			colFits.set(key, width);
-		}
-	}
-	const rowTexts = (row: DbiValue[]): (string | false)[] => row.map((value, index) => cellText(value, fields[index]));
-	for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
-		const texts = rowTexts(row);
-		for (const [key, fit] of colFits) {
-			const stringWidth = pdf.getStringWidth(texts[key] || '') + 6;
-			if (adjustingMode && stringWidth > startWidth) {
-				colFits.delete(key);
-			} else if (stringWidth > fit && stringWidth < startWidth * 3) {
-				colFits.set(key, stringWidth);
-			}
-		}
-	}
-	let fitted = 0;
-	for (const width of colFits.values()) {
-		fitted += width;
-	}
-	let surplusToAdd = 0;
-	if (adjustingMode) {
-		if (numFields === colFits.size) {
-			throw new PhpError('DivisionByZeroError');
-		}
-		surplusToAdd = ((colFits.size * startWidth) - fitted) / (numFields - colFits.size);
-	}
-	pdf.colTitles = titles;
-	pdf.colAlign = aligns;
-	pdf.tableWidths = new Map(fields.map((_field, index) => [index, titles.has(index) ? colFits.get(index) ?? startWidth + surplusToAdd : 0]));
-
-	const rowsResult = await dbi.query(query);
-	pdf.newTablePage();
-	const rows = function *(): Generator<(string | false)[]> {
-		for (let row = rowsResult.fetchRow(); row !== null; row = rowsResult.fetchRow()) {
-			yield rowTexts(row);
-		}
-	};
-	pdf.writeRows(rows(), pdf.fontSizePt);
 }
 
 /** Pdf::getTableDef(): one row per column with its type, nullability, default, relation and comment. */
@@ -256,7 +196,6 @@ async function tableDef(context: PmaContext, pdf: ReportPdf, db: string, table: 
 	pdf.startTable(titles);
 	pdf.newTablePage();
 	const comments = await getComments(context, db, table);
-	const rows: string[][] = [];
 	const columns = await dbi.getColumns(db, table);
 	for (const column of columns.values()) {
 		let type = extractColumnSpec(phpString(column.Type)).print_type;
@@ -274,9 +213,9 @@ async function tableDef(context: PmaContext, pdf: ReportPdf, db: string, table: 
 			data.push('');
 		}
 		data.push(comments[phpString(column.Field)] ?? '');
-		rows.push(data);
+		pdf.writeRow(data);
 	}
-	pdf.writeRows(rows, pdf.fontSizePt);
+	pdf.endRows();
 }
 
 /** Pdf::getTriggers(). */
@@ -287,12 +226,102 @@ async function triggerTable(context: PmaContext, pdf: ReportPdf, db: string, tab
 	}
 	pdf.startTable([[0, 'Name', 90, 'L'], [1, 'Time', 80, 'L'], [2, 'Event', 40, 'L'], [3, 'Definition', 240, 'L']]);
 	pdf.newTablePage();
-	pdf.writeRows(triggers.map(trigger => [trigger.name, trigger.actionTiming, trigger.event, trigger.definition]), pdf.fontSizePt);
+	for (const trigger of triggers) {
+		pdf.writeRow([trigger.name, trigger.actionTiming, trigger.event, trigger.definition]);
+	}
+	pdf.endRows();
 }
+
+type RowTexts = (row: DbiValue[]) => (string | false)[];
 
 /** Plugins\Export\ExportPdf. */
 export class ExportPdf extends ExportPlugin {
 	private readonly pdf = new ReportPdf();
+
+	/** Keeps a big report out of memory: full pages are compressed, and go out once that is enough to start the download. */
+	private releasePages(): void {
+		this.pdf.finishPages(STREAM_THRESHOLD);
+		if (this.run.out.takesParts && this.pdf.pendingLength >= STREAM_THRESHOLD) {
+			for (const part of this.pdf.take()) {
+				this.run.write(escapeBytes(part));
+			}
+		}
+	}
+
+	/** The first half of Pdf::mysqlReport(): sizes the columns to the titles and data. */
+	private async sizeColumns(query: string, columnTitle: (name: string) => string): Promise<RowTexts> {
+		const { pdf } = this;
+		const result = await this.dbi.stream(query, this.run.out.rowBatch);
+		const fields = result.getFieldsMeta();
+		const numFields = fields.length;
+		const availableWidth = pdf.pageWidth - pdf.lMargin - pdf.rMargin;
+		const startWidth = availableWidth / numFields;
+		let totalTitleWidth = 0;
+		const colFits = new Map<number, number>();
+		const titleWidth = new Map<number, number>();
+		const titles = new Map<number, string>();
+		const aligns = new Map<number, string>();
+		for (const [index, field] of fields.entries()) {
+			const name = columnTitle(field.name);
+			const stringWidth = pdf.getStringWidth(name) + 6;
+			titleWidth.set(index, stringWidth);
+			totalTitleWidth += stringWidth;
+			if (stringWidth < startWidth) {
+				colFits.set(index, stringWidth);
+			}
+			aligns.set(index, field.isType(FieldType.INT) && !field.isType(FieldType.BLOB) ? 'R' : 'L');
+			// Binary blobs get no title and no width.
+			if (!field.isType(FieldType.BLOB) || !field.isBinary) {
+				titles.set(index, name);
+			}
+		}
+		const adjustingMode = totalTitleWidth > availableWidth;
+		if (!adjustingMode) {
+			for (const [key, width] of titleWidth) {
+				colFits.set(key, width);
+			}
+		}
+		const rowTexts: RowTexts = row => row.map((value, index) => cellText(value, fields[index]));
+		await this.eachRow(result, (row) => {
+			const texts = rowTexts(row);
+			for (const [key, fit] of colFits) {
+				const stringWidth = pdf.getStringWidth(texts[key] || '') + 6;
+				if (adjustingMode && stringWidth > startWidth) {
+					colFits.delete(key);
+				} else if (stringWidth > fit && stringWidth < startWidth * 3) {
+					colFits.set(key, stringWidth);
+				}
+			}
+		});
+		let fitted = 0;
+		for (const width of colFits.values()) {
+			fitted += width;
+		}
+		let surplusToAdd = 0;
+		if (adjustingMode) {
+			if (numFields === colFits.size) {
+				throw new PhpError('DivisionByZeroError');
+			}
+			surplusToAdd = ((colFits.size * startWidth) - fitted) / (numFields - colFits.size);
+		}
+		pdf.colTitles = titles;
+		pdf.colAlign = aligns;
+		pdf.tableWidths = new Map(fields.map((_field, index) => [index, titles.has(index) ? colFits.get(index) ?? startWidth + surplusToAdd : 0]));
+		return rowTexts;
+	}
+
+	/** The second half: prints every row. */
+	private async mysqlReport(query: string, columnTitle: (name: string) => string): Promise<void> {
+		const { pdf } = this;
+		const rowTexts = await this.sizeColumns(query, columnTitle);
+		const result = await this.dbi.stream(query, this.run.out.rowBatch);
+		pdf.newTablePage();
+		await this.eachRow(result, (row) => {
+			pdf.writeRow(rowTexts(row));
+			this.releasePages();
+		});
+		pdf.endRows();
+	}
 
 	async exportHeader(): Promise<boolean> {
 		const title = this.run.context.request.post.pdf_report_title;
@@ -303,12 +332,7 @@ export class ExportPdf extends ExportPlugin {
 	}
 
 	override async exportFooter(): Promise<boolean> {
-		const bytes = this.pdf.output(new Date());
-		let text = '';
-		for (const byte of bytes) {
-			text += String.fromCodePoint(byte);
-		}
-		return this.run.write(escapeBinary(text));
+		return this.run.write(escapeBytes(this.pdf.output(new Date())));
 	}
 
 	override async exportDBHeader(): Promise<boolean> {
@@ -328,7 +352,7 @@ export class ExportPdf extends ExportPlugin {
 		this.pdf.dbAlias = dbAlias;
 		this.pdf.tableAlias = tableAlias;
 		this.pdf.purpose = 'Dumping data';
-		await mysqlReport(this.run.context, this.pdf, sqlQuery, aliases, db, table);
+		await this.mysqlReport(sqlQuery, name => this.columnAlias(aliases, db, table, name));
 		return true;
 	}
 
@@ -339,7 +363,7 @@ export class ExportPdf extends ExportPlugin {
 		if (db !== null) {
 			await this.dbi.selectDb(db);
 		}
-		await mysqlReport(this.run.context, this.pdf, sqlQuery, {}, db ?? '', '');
+		await this.mysqlReport(sqlQuery, name => name);
 		return true;
 	}
 
@@ -354,6 +378,8 @@ export class ExportPdf extends ExportPlugin {
 		} else if (exportMode === 'triggers') {
 			await triggerTable(this.run.context, this.pdf, db, table);
 		}
+		this.releasePages();
+		await this.run.out.drain();
 		return true;
 	}
 }

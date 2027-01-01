@@ -8,23 +8,43 @@ export function escapeBinary(bytes: string): string {
 	return bytes.replaceAll(/[\u{80}-\u{FF}]/gu, character => String.fromCodePoint(BYTE_BASE + (character.codePointAt(0) as number)));
 }
 
+/** A binary file as export text, like escapeBinary() for a byte array. */
+export function escapeBytes(bytes: Uint8Array): string {
+	const units = new Uint16Array(bytes.length);
+	for (const [index, byte] of bytes.entries()) {
+		units[index] = byte < 0x80 ? byte : BYTE_BASE + byte;
+	}
+	// Unlike TextDecoder, Buffer keeps lone surrogates.
+	return Buffer.from(units.buffer, units.byteOffset, units.byteLength).toString('utf16le');
+}
+
 /** UTF-8 encodes export text, turning the characters escapeBinary() made back into single bytes. */
 export function encodeOutput(text: string): Uint8Array<ArrayBuffer> {
 	const encoder = new TextEncoder();
-	const parts = text.split(/([\u{DC80}-\u{DCFF}]+)/u);
-	const chunks = parts.map((part, index) => {
-		if (index % 2 === 0) {
-			return encoder.encode(part);
-		}
-		return Uint8Array.from(part, character => (character.codePointAt(0) as number) - BYTE_BASE);
-	});
-	const result = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
-	let offset = 0;
-	for (const chunk of chunks) {
-		result.set(chunk, offset);
-		offset += chunk.length;
+	if (!/[\u{DC80}-\u{DCFF}]/u.test(text)) {
+		return encoder.encode(text);
 	}
-	return result;
+	// Compressed data switches between low and high bytes all the time, so nothing may be allocated per switch.
+	const result = new Uint8Array(text.length * 3);
+	const untilByte = /[^\u{DC80}-\u{DCFF}]+/uy;
+	let length = 0;
+	let index = 0;
+	while (index < text.length) {
+		const unit = text.codePointAt(index) as number;
+		if (unit < 0x80) {
+			result[length++] = unit;
+			index++;
+		} else if (unit >= BYTE_BASE + 0x80 && unit <= BYTE_BASE + 0xFF) {
+			result[length++] = unit - BYTE_BASE;
+			index++;
+		} else {
+			untilByte.lastIndex = index;
+			const [run] = untilByte.exec(text) as RegExpExecArray;
+			length += encoder.encodeInto(run, result.subarray(length)).written;
+			index += run.length;
+		}
+	}
+	return result.slice(0, length);
 }
 
 /** Export text as htmlspecialchars() without ENT_SUBSTITUTE reads it: the decoded UTF-8, or '' when the bytes are not valid UTF-8. */
@@ -103,15 +123,6 @@ export function substituteInvalid(bytes: string): string {
 			text += String.fromCodePoint(codePoint);
 			position += size;
 		}
-	}
-	return text;
-}
-
-/** A byte array as a byte string, one char per byte like the DBI's binary columns. */
-export function bytesToString(bytes: Uint8Array): string {
-	let text = '';
-	for (let start = 0; start < bytes.length; start += 8192) {
-		text += String.fromCodePoint(...bytes.subarray(start, start + 8192));
 	}
 	return text;
 }

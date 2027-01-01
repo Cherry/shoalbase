@@ -2,6 +2,8 @@
 // A small, dependency-free stand-in for the parts of TCPDF 6.10 that phpMyAdmin's PDF schema and PDF export use.
 // Layout follows TCPDF (DejaVu Sans metrics, cell padding, wrapping, page breaks); the text is drawn with the standard
 // Helvetica faces instead of embedded DejaVu subsets, so characters outside WinAnsi print as "?".
+import { deflateSync } from 'node:zlib';
+
 import {
 	FONT_ASCENT,
 	FONT_DESCENT,
@@ -47,12 +49,15 @@ interface GraphicVars {
 }
 
 interface PageData {
+	id: number;
 	content: string;
 	wPt: number;
 	hPt: number;
 	annotations: { rect: [number, number, number, number]; link: number; }[];
-	/** Length of the footer at the end of the content; drawing added later goes in front of it. */
-	footerLength: number;
+	/** Kept apart from the content, because drawing added to a closed page goes in front of it. */
+	footer: string;
+	/** What the page refers to once finishPages() has written its content and footer, which are empty from then on. */
+	streams: string;
 }
 
 interface Outline {
@@ -79,10 +84,9 @@ export function phpFixed(value: number, decimals: number): string {
 	return value.toFixed(decimals);
 }
 
-/** TCPDF_STATIC::_escape(): the characters a PDF literal string needs escaped. */
+/** TCPDF_STATIC::_escape(): the characters a PDF literal string needs escaped; cell() has replaced carriage returns already. */
 function escapePdfString(value: string): string {
-	return value.replaceAll('\\', '\\\\').replaceAll('(', String.raw`\(`).replaceAll(')', String.raw`\)`)
-		.replaceAll('\r', String.raw`\r`);
+	return value.replaceAll(/[\\()]/g, String.raw`\$&`);
 }
 
 /** A text string for the document catalogue: UTF-16BE with a byte order mark, as hex. */
@@ -120,6 +124,18 @@ export class Tcpdf {
 	private readonly outlines: Outline[] = [];
 	private readonly aliases = new Map<string, string>();
 	private readonly defaultGraphicVars: GraphicVars;
+	/** The parts of the document written so far that take() has not handed over. */
+	private written: Uint8Array[] = [];
+	/** Where each object starts in the document, by object number. */
+	private readonly offsets: number[] = [];
+	private documentLength = 0;
+	/** Objects 1 to 4 are the catalogue, the page tree and the two fonts. */
+	private lastObject = 4;
+	/** The stream that prints the number of pages, which every finished page shares. */
+	private pageCountObject = 0;
+	private firstUnfinishedPage = 1;
+	/** How many bytes of the document are waiting for take(). */
+	pendingLength = 0;
 	/** Scale factor: points per user unit. */
 	readonly unit: number;
 	pageWidth = 0;
@@ -167,6 +183,40 @@ export class Tcpdf {
 		this.setAutoPageBreak(true, 2 * margin);
 		this.setFontSize(12);
 		this.defaultGraphicVars = this.getGraphicVars();
+	}
+
+	private newObject(): number {
+		this.lastObject++;
+		return this.lastObject;
+	}
+
+	private write(text: string): void {
+		const bytes = Buffer.from(text, 'latin1');
+		this.written.push(bytes);
+		this.pendingLength += bytes.length;
+		this.documentLength += bytes.length;
+	}
+
+	private writeObject(id: number, body: string): void {
+		if (this.documentLength === 0) {
+			this.write('%PDF-1.7\n%\u{E2}\u{E3}\u{CF}\u{D3}\n');
+		}
+		this.offsets[id] = this.documentLength;
+		this.write(`${id} 0 obj\n${body}\nendobj\n`);
+	}
+
+	private writeStream(id: number, data: string, filter = ''): void {
+		this.writeObject(id, `<< ${filter}/Length ${data.length} >>\nstream\n${data}\nendstream`);
+	}
+
+	/** Everything drawn on a page, with every alias replaced except the number of pages. */
+	private pageContent(page: number): string {
+		const { content, footer } = this.pages[page];
+		let replaced = (content + footer).replaceAll(ALIAS_NUM_PAGE, () => String(page));
+		for (const [name, value] of this.aliases) {
+			replaced = replaced.replaceAll(name, () => value);
+		}
+		return replaced;
 	}
 
 	private setPageOrientation(orientation: Orientation): void {
@@ -244,15 +294,12 @@ export class Tcpdf {
 	private setFooter(): void {
 		this.inFooter = true;
 		const vars = this.getGraphicVars();
-		const current = this.pages[this.page] as PageData;
-		const start = current.content.length;
 		this.out('');
 		this.runDecoration(this.pageHeight, () => {
 			this.setFont('', this.footerFontSize);
 			this.footer();
 		});
 		this.setGraphicVars(vars);
-		current.footerLength = current.content.length - start;
 		this.inFooter = false;
 	}
 
@@ -364,11 +411,10 @@ export class Tcpdf {
 		if (current === undefined) {
 			return;
 		}
-		if (this.inFooter || current.footerLength === 0) {
-			current.content += `${code}\n`;
+		if (this.inFooter) {
+			current.footer += `${code}\n`;
 		} else {
-			const split = current.content.length - current.footerLength;
-			current.content = `${current.content.slice(0, split)}${code}\n${current.content.slice(split)}`;
+			current.content += `${code}\n`;
 		}
 	}
 
@@ -419,7 +465,7 @@ export class Tcpdf {
 		const vars = this.getGraphicVars();
 		this.page++;
 		this.setPageOrientation(orientation === '' ? this.curOrientation : orientation);
-		this.pages[this.page] = { content: '', wPt: this.pageWidth * this.unit, hPt: this.pageHeight * this.unit, annotations: [], footerLength: 0 };
+		this.pages[this.page] = { id: this.newObject(), content: '', wPt: this.pageWidth * this.unit, hPt: this.pageHeight * this.unit, annotations: [], footer: '', streams: '' };
 		this.x = this.lMargin;
 		this.y = this.tMargin;
 		this.setGraphicVars(vars);
@@ -649,48 +695,88 @@ export class Tcpdf {
 		}
 	}
 
-	/** TCPDF::Close() and the document writer: pages, fonts, links, outlines and the info dictionary. */
+	/** Hands over the parts of the document written since the last call. */
+	take(): Uint8Array[] {
+		const parts = this.written;
+		this.written = [];
+		this.pendingLength = 0;
+		return parts;
+	}
+
+	/**
+	 * Once the pages before the current one hold `limit` bytes, writes them compressed and frees their memory.
+	 * Nothing may be drawn on them, and no alias set, after that.
+	 */
+	finishPages(limit: number): void {
+		let held = 0;
+		for (let page = this.firstUnfinishedPage; page < this.page; page++) {
+			held += this.pages[page].content.length;
+		}
+		if (held < limit) {
+			return;
+		}
+		if (this.pageCountObject === 0) {
+			this.pageCountObject = this.newObject();
+		}
+		for (; this.firstUnfinishedPage < this.page; this.firstUnfinishedPage++) {
+			const pageData = this.pages[this.firstUnfinishedPage];
+			// The number of pages is not known yet, so the text stops there and goes on after the shared stream that prints it.
+			const streams = this.pageContent(this.firstUnfinishedPage)
+				.replaceAll(ALIAS_NB_PAGES, () => `)] TJ\n${ALIAS_NB_PAGES}[(`)
+				.split(ALIAS_NB_PAGES)
+				.map((part) => {
+					const id = this.newObject();
+					this.writeStream(id, deflateSync(Buffer.from(part, 'latin1')).toString('latin1'), '/Filter /FlateDecode ');
+					return `${id} 0 R`;
+				});
+			pageData.streams = `[${streams.join(` ${this.pageCountObject} 0 R `)}]`;
+			pageData.content = '';
+			pageData.footer = '';
+		}
+	}
+
+	/** TCPDF::Close() and the document writer: what finishPages() and take() left of the document. */
 	output(now: Date): Uint8Array {
 		if (this.page === 0) {
 			this.addPage();
 		}
 		this.page = this.numpages;
 		this.endPage();
-		const objects: string[] = [];
-		const add = (body: string): number => {
-			objects.push(body);
-			return objects.length;
-		};
-		const catalogId = add('');
-		const pagesId = add('');
-		const regularId = add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
-		const boldId = add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
-		// Page objects come first so annotations and outlines can point at them.
-		const pageIds = this.pages.slice(1).map(() => add(''));
+		const [catalogId, pagesId, regularId, boldId] = [1, 2, 3, 4];
 		const destination = (page: number, y: number): string => {
 			const target = this.pages[page] ?? this.pages[1];
-			const pageId = pageIds[this.pages.indexOf(target) - 1];
-			return `[${pageId} 0 R /XYZ 0 ${fmt(target.hPt - (y * this.unit))} null]`;
+			return `[${target.id} 0 R /XYZ 0 ${fmt(target.hPt - (y * this.unit))} null]`;
 		};
-		for (const [index, pageData] of this.pages.slice(1).entries()) {
-			let content = pageData.content.replaceAll(ALIAS_NUM_PAGE, () => String(index + 1)).replaceAll(ALIAS_NB_PAGES, () => String(this.numpages));
-			for (const [name, value] of this.aliases) {
-				content = content.replaceAll(name, () => value);
+		this.writeObject(regularId, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+		this.writeObject(boldId, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+		if (this.pageCountObject !== 0) {
+			this.writeStream(this.pageCountObject, `[(${this.numpages})] TJ`);
+		}
+		const kids: string[] = [];
+		for (let page = 1; page <= this.numpages; page++) {
+			const pageData = this.pages[page];
+			let { streams } = pageData;
+			if (streams === '') {
+				const content = this.pageContent(page).replaceAll(ALIAS_NB_PAGES, () => String(this.numpages));
+				const contentId = this.newObject();
+				this.writeStream(contentId, content);
+				streams = `${contentId} 0 R`;
 			}
-			const contentId = add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
 			const annotationIds = pageData.annotations.map(({ rect, link }) => {
 				const target = this.links[link - 1] ?? { page: 1, y: 0 };
-				return add(`<< /Type /Annot /Subtype /Link /Rect [${rect.map(value => fmt(value)).join(' ')}] /Border [0 0 0] /Dest ${destination(target.page, target.y)} >>`);
+				const id = this.newObject();
+				this.writeObject(id, `<< /Type /Annot /Subtype /Link /Rect [${rect.map(value => fmt(value)).join(' ')}] /Border [0 0 0] /Dest ${destination(target.page, target.y)} >>`);
+				return id;
 			});
 			const annotations = annotationIds.length > 0 ? ` /Annots [${annotationIds.map(id => `${id} 0 R`).join(' ')}]` : '';
-			objects[pageIds[index] - 1] = `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${fmt(pageData.wPt)} ${fmt(pageData.hPt)}] /Resources << /Font << /F1 ${regularId} 0 R /F2 ${boldId} 0 R >> >> /Contents ${contentId} 0 R${annotations} >>`;
+			this.writeObject(pageData.id, `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${fmt(pageData.wPt)} ${fmt(pageData.hPt)}] /Resources << /Font << /F1 ${regularId} 0 R /F2 ${boldId} 0 R >> >> /Contents ${streams}${annotations} >>`);
+			kids.push(`${pageData.id} 0 R`);
 		}
-		objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
+		this.writeObject(pagesId, `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${kids.length} >>`);
 		let outlines = '';
 		if (this.outlines.length > 0) {
-			const rootId = add('');
-			const firstId = objects.length + 1;
-			const ids = this.outlines.map((_outline, index) => firstId + index);
+			const rootId = this.newObject();
+			const ids = this.outlines.map(() => this.newObject());
 			// Each entry's parent is the closest earlier entry one level up; siblings link to each other.
 			const parents = this.outlines.map((outline, index) => {
 				for (let previous = index - 1; previous >= 0; previous--) {
@@ -715,28 +801,23 @@ export class Tcpdf {
 				if (children.length > 0) {
 					entry += ` /First ${children[0]} 0 R /Last ${children.at(-1)} 0 R /Count 0`;
 				}
-				add(`${entry} /Dest ${destination(outline.page, outline.y)} >>`);
+				this.writeObject(ids[index], `${entry} /Dest ${destination(outline.page, outline.y)} >>`);
 			}
 			const top = childrenOf(rootId);
-			objects[rootId - 1] = `<< /Type /Outlines /First ${top[0]} 0 R /Last ${top.at(-1)} 0 R >>`;
+			this.writeObject(rootId, `<< /Type /Outlines /First ${top[0]} 0 R /Last ${top.at(-1)} 0 R >>`);
 			outlines = ` /Outlines ${rootId} 0 R /PageMode /UseOutlines`;
 		}
-		objects[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R${outlines} >>`;
+		this.writeObject(catalogId, `<< /Type /Catalog /Pages ${pagesId} 0 R${outlines} >>`);
 		const date = pdfDate(now);
-		const infoId = add(`<< /Title ${textString(this.title)} /Author ${textString(this.author)} /Producer ${textString('phpMyAdmin')} /CreationDate (${date}) /ModDate (${date}) >>`);
+		const infoId = this.newObject();
+		this.writeObject(infoId, `<< /Title ${textString(this.title)} /Author ${textString(this.author)} /Producer ${textString('phpMyAdmin')} /CreationDate (${date}) /ModDate (${date}) >>`);
 
-		let pdf = '%PDF-1.7\n%\u{E2}\u{E3}\u{CF}\u{D3}\n';
-		const offsets: number[] = [];
-		for (const [index, body] of objects.entries()) {
-			offsets.push(pdf.length);
-			pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+		const xref = this.documentLength;
+		let trailer = `xref\n0 ${this.lastObject + 1}\n0000000000 65535 f \n`;
+		for (let id = 1; id <= this.lastObject; id++) {
+			trailer += `${String(this.offsets[id]).padStart(10, '0')} 00000 n \n`;
 		}
-		const xref = pdf.length;
-		pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-		for (const offset of offsets) {
-			pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
-		}
-		pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R /Info ${infoId} 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-		return Uint8Array.from(pdf, character => character.codePointAt(0) as number);
+		this.write(`${trailer}trailer\n<< /Size ${this.lastObject + 1} /Root ${catalogId} 0 R /Info ${infoId} 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+		return Buffer.concat(this.take());
 	}
 }

@@ -25,7 +25,7 @@ export class PhpError extends Error {
 }
 
 // Smaller exports are built whole, which keeps phpMyAdmin's exact bytes and lets an error still replace the file.
-const STREAM_THRESHOLD = 2_097_152;
+export const STREAM_THRESHOLD = 2_097_152;
 // Bigger exports then go out in pieces of at least this size, so many small tables do not become many small writes.
 const STREAM_CHUNK = 65536;
 const ROW_BATCH = 262144;
@@ -92,6 +92,11 @@ export class ExportOutput {
 	/** How many bytes of rows to read at a time. "View output as text" stays in memory anyway, and its page needs the connection again. */
 	get rowBatch(): number {
 		return this.asfile ? ROW_BATCH : Infinity;
+	}
+
+	/** Whether a file that upstream only writes at its very end may be written in parts: text and separate files would show the difference. */
+	get takesParts(): boolean {
+		return this.asfile && !this.separateFiles;
 	}
 
 	/** Called between batches of rows and between tables, where a big export hands over what it has so far. */

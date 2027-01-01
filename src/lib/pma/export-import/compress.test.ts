@@ -3,9 +3,9 @@ import { gunzipSync, inflateRawSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 
 import {
-	bytesToString,
 	encodeOutput,
 	escapeBinary,
+	escapeBytes,
 	substituteInvalid,
 	validUtf8OrEmpty,
 } from './bytes.ts';
@@ -78,14 +78,23 @@ describe('binary bytes in export text', () => {
 		expect([...encodeOutput(text)]).toEqual([0xC3, 0xA9, 0x20, 0x00, 0xFF, 0x80, 0x20, 0xC3, 0xBC]);
 	});
 
+	it('writes every byte of a binary file back unchanged', () => {
+		const file = Uint8Array.from({ length: 70000 }, (_value, index) => (index * 7 + (index >> 8)) % 256);
+		expect(Buffer.from(encodeOutput(escapeBytes(file))).equals(file)).toBe(true);
+	});
+
+	it('tells bytes from the surrogates of an emoji, and replaces a broken one', () => {
+		const text = `${escapeBinary('ÿ')}😀${escapeBinary('\u{80}')}a\u{D83D}`;
+		expect(Buffer.from(encodeOutput(text)).toString('hex')).toBe('fff09f98808061efbfbd');
+	});
+
 	it('leaves private-use characters in text alone, such as those of icon fonts', () => {
 		expect(new TextDecoder().decode(encodeOutput('icon \u{F7A0}'))).toBe('icon \u{F7A0}');
 	});
 
-	it('turns invalid UTF-8 into replacement characters and converts byte arrays back', () => {
+	it('turns invalid UTF-8 into replacement characters', () => {
 		expect(substituteInvalid('aÿbÃ©')).toBe('a�bé');
 		expect(substituteInvalid('plain')).toBe('plain');
-		expect(bytesToString(new Uint8Array([0x41, 0xFF]))).toBe('Aÿ');
 	});
 
 	// Expected values from htmlspecialchars(..., ENT_SUBSTITUTE) in the oracle container.
@@ -105,7 +114,7 @@ describe('binary bytes in export text', () => {
 		['f5', 'efbfbd'],
 		['e28241', 'efbfbd41'],
 	])('replaces invalid UTF-8 in %s the way PHP does', (input, expected) => {
-		const bytes = bytesToString(Uint8Array.from(Buffer.from(input, 'hex')));
+		const bytes = Buffer.from(input, 'hex').toString('latin1');
 		expect(Buffer.from(substituteInvalid(bytes), 'utf8').toString('hex')).toBe(expected);
 	});
 

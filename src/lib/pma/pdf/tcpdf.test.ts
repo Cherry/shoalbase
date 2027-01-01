@@ -1,3 +1,5 @@
+import { inflateSync } from 'node:zlib';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -17,6 +19,30 @@ function latin1(bytes: Uint8Array): string {
 /** The text-drawing operators of a page, as "x y text". */
 function texts(pdf: Tcpdf, page = pdf.page): string[] {
 	return (pdf.pages[page]?.content ?? '').matchAll(/BT ([\d.-]+) ([\d.-]+) Td \[\((.*?)\)\] TJ ET/g).map(match => `${match[1]} ${match[2]} ${match[3]}`).toArray();
+}
+
+/** What each page draws, found the way a reader does: through the xref table, the page tree and the content streams. */
+function readPages(bytes: Uint8Array): string[] {
+	const file = Buffer.from(bytes);
+	const text = file.toString('latin1');
+	const xref = Number(/startxref\n(\d+)\n%%EOF\n$/.exec(text)?.[1]);
+	const offsets = text.slice(xref).matchAll(/^(\d{10}) \d{5} [fn] $/gm).map(match => Number(match[1]))
+		.toArray();
+	const object = (id: number): { dictionary: string; start: number; } => {
+		const start = offsets[id] + `${id} 0 obj\n`.length;
+		expect(text.slice(offsets[id], start)).toBe(`${id} 0 obj\n`);
+		const end = text.indexOf('\n', start);
+		return { dictionary: text.slice(start, end), start: end + 'stream\n'.length + 1 };
+	};
+	const references = (value = ''): number[] => value.matchAll(/(\d+) 0 R/g).map(match => Number(match[1])).toArray();
+	const stream = (id: number): string => {
+		const { dictionary, start } = object(id);
+		const data = file.subarray(start, start + Number(/\/Length (\d+)/.exec(dictionary)?.[1]));
+		return (dictionary.includes('/FlateDecode') ? inflateSync(data) : data).toString('latin1');
+	};
+	const [pagesId] = references(object(1).dictionary);
+	return references(/\/Kids \[(.*?)\]/.exec(object(pagesId).dictionary)?.[1])
+		.map(id => references(/\/Contents (\[.*?\]|\d+ 0 R)/.exec(object(id).dictionary)?.[1]).map(content => stream(content)).join('\n'));
 }
 
 /** An A3 landscape report in points, as the PDF export builds it. */
@@ -258,8 +284,8 @@ describe('pages', () => {
 		pdf.addPage();
 		pdf.page = 1;
 		pdf.line(1, 2, 3, 4);
-		const content = pdf.pages[1].content;
-		expect(content.indexOf('1.000000 839.890000 m')).toBeLessThan(content.indexOf('(foot)'));
+		const [content] = readPages(pdf.output(NOW));
+		expect(content).toMatch(/1\.000000 839\.890000 m[\s\S]*\(foot\)/);
 	});
 
 	it('replaces the page aliases and custom aliases in every page', () => {
@@ -271,6 +297,45 @@ describe('pages', () => {
 		const output = latin1(pdf.output(NOW));
 		expect(output).toContain('(1 of 2 two)');
 		expect(output).toContain('(2)');
+	});
+});
+
+describe('finishPages', () => {
+	/** Three pages that print their number and the number of pages, finished along the way or not at all. */
+	function numbered(limit: number): { pdf: Tcpdf; parts: Uint8Array[]; } {
+		class Numbered extends Tcpdf {
+			override footer(): void {
+				this.setY(-15);
+				this.cell(0, 6, `Page ${ALIAS_NUM_PAGE}/${ALIAS_NB_PAGES} of @title@`);
+			}
+		}
+		const pdf = new Numbered('P', 'pt', 'A4');
+		pdf.setAlias('@title@', 'report');
+		const parts: Uint8Array[] = [];
+		for (const name of ['one', 'two', 'three']) {
+			pdf.addPage();
+			pdf.cell(0, 10, name);
+			pdf.finishPages(limit);
+			parts.push(...pdf.take());
+		}
+		return { pdf, parts };
+	}
+
+	it('hands over full pages early and still ends up with the same document', () => {
+		const { pdf, parts } = numbered(1);
+		expect(parts.length).toBeGreaterThan(0);
+		expect(pdf.pages[1].content).toBe('');
+		const pages = readPages(Buffer.concat([...parts, pdf.output(NOW)]));
+		// The shared page count splits the text, which a reader joins again because nothing moves in between.
+		const joined = pages.map(page => page.replaceAll(/\)\] TJ\s+\[\(/g, ''));
+		expect(joined).toEqual(readPages(numbered(Infinity).pdf.output(NOW)));
+		expect(joined[1]).toContain('(Page 2/3 of report)');
+	});
+
+	it('leaves a small document alone', () => {
+		const { pdf, parts } = numbered(1_000_000);
+		expect(parts).toEqual([]);
+		expect(latin1(pdf.output(NOW))).not.toContain('/FlateDecode');
 	});
 });
 
