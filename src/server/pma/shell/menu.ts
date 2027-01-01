@@ -37,8 +37,17 @@ export async function currentUserHasPrivilege(dbi: DatabaseInterface, privilege:
 	if (user === '') {
 		return true;
 	}
-	for (const query of currentUserPrivilegeQueries(user, host, privilege, db, table)) {
-		if (phpTruthy(await dbi.fetchValue(query))) {
+	// The global and the schema's answer are the same for every table, so the session keeps them for a while like other facts about the account.
+	const [global, schema, ...others] = currentUserPrivilegeQueries(user, host, privilege, db, table);
+	const isGranted = async (query: string): Promise<boolean> => phpTruthy(await dbi.fetchValue(query));
+	if (await dbi.rememberAccount(`privilege ${privilege}`, () => isGranted(global))) {
+		return true;
+	}
+	if (schema !== undefined && await dbi.rememberAccount(`privilege ${privilege} ${db}`, () => isGranted(schema))) {
+		return true;
+	}
+	for (const query of others) {
+		if (await isGranted(query)) {
 			return true;
 		}
 	}

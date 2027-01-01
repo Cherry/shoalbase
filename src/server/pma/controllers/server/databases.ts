@@ -2,6 +2,7 @@
 import { withMysqlDie } from './mysql-die.ts';
 import { renderServerTemplate } from './render.ts';
 import { loadReplicationInfo } from './replication-info.ts';
+import { buildCharsetList } from '../../../../lib/pma/charsets.ts';
 import { isSystemSchema } from '../../../../lib/pma/dbi-sql.ts';
 import { Message } from '../../../../lib/pma/message.ts';
 import {
@@ -18,7 +19,6 @@ import { getCommon } from '../../../../lib/twig/url.ts';
 import { findCollationByName, getCharsets, getCollations } from '../../core/charsets.ts';
 import { getMessage } from '../../core/generator.ts';
 
-import type { Collation } from '../../../../lib/pma/charsets.ts';
 import type { ReplicationSideInfo } from '../../../../lib/pma/server/replication-info.ts';
 import type { PmaContext } from '../../core/context.ts';
 import type { DbiRow } from '../../core/dbi.ts';
@@ -82,12 +82,7 @@ async function charsetList(context: PmaContext) {
 	const charsets = await getCharsets(context);
 	const collations = await getCollations(context);
 	const serverCollation = await context.dbi.getServerCollation();
-	return charsets.values().map((charset) => {
-		const collationList = (collations.get(charset.getName()) ?? new Map<string, Collation>()).values().map((collation) => {
-			return { name: collation.getName(), description: collation.getDescription(), is_selected: serverCollation === collation.getName() };
-		}).toArray();
-		return { name: charset.getName(), description: charset.getDescription(), collations: collationList };
-	}).toArray();
+	return buildCharsetList(charsets, collations, serverCollation);
 }
 
 export async function databasesController(context: PmaContext): Promise<Response> {

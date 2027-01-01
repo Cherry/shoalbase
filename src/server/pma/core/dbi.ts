@@ -3,6 +3,7 @@
 import { type DbiValue, decodeValue, toFieldMetadata } from './field-values.ts';
 import { getIndexesFromDbi } from './index.ts';
 import { RowStream, type StreamingConnection } from './row-stream.ts';
+import { rememberServerFact } from './server-facts.ts';
 import {
 	type DbiRow,
 	escapeMysqlLikeString,
@@ -57,11 +58,15 @@ export class DbiQueryError extends Error {
 const SERVER_STATUS_NO_BACKSLASH_ESCAPES = 512;
 
 const READ_ONLY = /^\s*(?:SELECT|SHOW)\b/i;
+const USE = /^\s*USE\b/i;
 /** Lookups whose answer only another statement can change; status, processes and warnings are different every time. */
-const METADATA = /^(?:SHOW (?:FULL |SESSION )?(?:COLUMNS|INDEXES|TABLES|CREATE TABLE|VARIABLES)\b|SELECT @@\w+;?$|(?!.*PROCESSLIST).*INFORMATION_SCHEMA)/is;
+const METADATA = /^(?:SHOW +(?:FULL |SESSION )?(?:COLUMNS|INDEXES|TABLES|CREATE TABLE|VARIABLES)\b|SELECT @@\w+;?$|(?!.*PROCESSLIST).*INFORMATION_SCHEMA)/is;
+/** Lookups that name their database, or do not depend on one, so their answers survive a USE. */
+const NAMES_DATABASE = /^SHOW +(?:(?:FULL )?(?:COLUMNS|INDEXES|TABLES) FROM |CREATE TABLE `.*`\.`|SESSION VARIABLES LIKE 'FOREIGN_KEY_CHECKS')|^SELECT (?!.*DATABASE\(\)).*INFORMATION_SCHEMA/is;
 const ACCOUNT_CHANGE = /^\s*(?:GRANT|REVOKE|FLUSH|SET\s+(?:DEFAULT\s+)?ROLE|(?:CREATE|ALTER|DROP|RENAME)\s+(?:USER|ROLE))\b/i;
 // Keeps a long export, which asks about every table once, from holding on to all of the answers.
 const MAX_ANSWERS = 100;
+const ER_SPECIFIC_ACCESS_DENIED_ERROR = 1227;
 /** How long the session remembers what an account may do, so a grant made elsewhere shows up within a minute. */
 const ACCOUNT_FACTS_MS = 60000;
 
@@ -180,6 +185,8 @@ export interface DatabaseInterfaceOptions {
 	mysqlLocale?: string;
 	/** SessionCache for the current server: values upstream keeps in $_SESSION['cache'] between requests. */
 	sessionCache?: { get(name: string): unknown; set(name: string, value: unknown): void; };
+	/** Tells the configured servers apart for what the Worker remembers about them. */
+	server?: number;
 }
 
 interface QueryOutcome {
@@ -196,6 +203,12 @@ const mysqlError = (error: unknown): DbiError | null => {
 	}
 	return null;
 };
+
+/** The version in the server's greeting, which mysql2 keeps but its typings leave out. */
+function greetedVersion(connection: Connection | undefined): string | undefined {
+	const { connection: inner } = (connection ?? {}) as { connection?: { _handshakePacket?: { serverVersion?: string; }; }; };
+	return inner?._handshakePacket?.serverVersion;
+}
 
 /** DatabaseInterface for one request; the per-session caches upstream keeps (SessionCache) live for the request only. */
 export class DatabaseInterface {
@@ -216,6 +229,8 @@ export class DatabaseInterface {
 	private readonly answers = new Map<string, Promise<QueryOutcome | false>>();
 	/** MariaDB keeps a failed statement's warning until a lookup is really sent, and would show it after the user's next query. */
 	private hasStaleWarning = false;
+	/** The connection's default database: null before the first USE, and undefined after a statement that may have changed it. */
+	private database: string | null | undefined;
 	private readonly tableCache = new Map<string, Map<string, DbiRow>>();
 	/** $GLOBALS['collation_connection'] after postConnect(). */
 	collationConnection = '';
@@ -227,13 +242,24 @@ export class DatabaseInterface {
 	private async openAndPostConnect(): Promise<Connection> {
 		this.connection = await this.options.connect();
 		await this.postConnect();
+		this.database = null;
 		this.ready = true;
 		return this.connection;
 	}
 
+	/** The version, comment and name handling of the server, which has to answer only once for each version it greets with. */
+	private async serverVersion(): Promise<DbiRow | null> {
+		const load = (): Promise<DbiRow | null> => this.fetchSingleRow('SELECT @@version, @@version_comment, @@lower_case_table_names');
+		const greeting = greetedVersion(this.connection);
+		if (greeting === undefined || this.options.server === undefined) {
+			return load();
+		}
+		return rememberServerFact(`version\n${this.options.server}\n${greeting}`, load);
+	}
+
 	/** DatabaseInterface::postConnect(): version detection, connection charset, message locale and SQL parser context. */
 	private async postConnect(): Promise<void> {
-		const row = await this.fetchSingleRow('SELECT @@version, @@version_comment, @@lower_case_table_names');
+		const row = await this.serverVersion();
 		const version = parseServerVersion(row);
 		this.versionString = version.versionString;
 		this.versionInt = version.versionInt;
@@ -326,7 +352,16 @@ export class DatabaseInterface {
 		if (READ_ONLY.test(sql)) {
 			return;
 		}
-		this.answers.clear();
+		if (USE.test(sql)) {
+			for (const question of this.answers.keys()) {
+				if (!NAMES_DATABASE.test(question)) {
+					this.answers.delete(question);
+				}
+			}
+		} else {
+			this.answers.clear();
+		}
+		this.database = undefined;
 		if (ACCOUNT_CHANGE.test(sql)) {
 			this.options.sessionCache?.set('account', undefined);
 		}
@@ -350,8 +385,11 @@ export class DatabaseInterface {
 			return this.tryQuery(sql, false);
 		}
 		await this.link();
-		if (this.hasStaleWarning || this.answers.size >= MAX_ANSWERS) {
+		if (this.answers.size >= MAX_ANSWERS) {
 			this.answers.clear();
+		}
+		if (this.hasStaleWarning) {
+			this.answers.delete(sql);
 			this.hasStaleWarning = false;
 		}
 		let answer = this.answers.get(sql);
@@ -384,7 +422,7 @@ export class DatabaseInterface {
 			return { rows: [], fields: [], affectedRows: header.affectedRows, warningCount: header.warningStatus };
 		}
 		const fieldList = (columns ?? []) as FieldPacket[];
-		const decoded = (rows as (Buffer | null)[][]).map(row => row.map((value, index) => decodeValue(value, fieldList[index])));
+		const decoded = (rows as (Buffer | string | null)[][]).map(row => row.map((value, index) => decodeValue(value, fieldList[index])));
 		// mysqli reports the row count of a buffered SELECT as its affected rows.
 		return { rows: decoded, fields: fieldList, affectedRows: decoded.length, warningCount: 0 };
 	}
@@ -448,19 +486,10 @@ export class DatabaseInterface {
 		return { until: Date.now() + ACCOUNT_FACTS_MS, facts: {} };
 	}
 
-	/** remember() that also lasts for a while in the session, as upstream's SessionCache does for facts about the account. */
-	private rememberAccount<T>(key: string, compute: () => Promise<T>): Promise<T> {
-		return this.remember(key, async () => {
-			const { facts } = this.accountFacts();
-			if (Object.hasOwn(facts, key)) {
-				return facts[key] as T;
-			}
-			const value = await compute();
-			// Read again, because computing one fact can store others.
-			const current = this.accountFacts();
-			this.options.sessionCache?.set('account', { ...current, facts: { ...current.facts, [key]: value } });
-			return value;
-		});
+	private storeAccountFact(key: string, value: unknown): void {
+		// Read again, because computing one fact can store others.
+		const current = this.accountFacts();
+		this.options.sessionCache?.set('account', { ...current, facts: { ...current.facts, [key]: value } });
 	}
 
 	private async hasPrivilegeRow(buildQuery: (user: string, host: string, collation: string) => string): Promise<boolean> {
@@ -709,6 +738,32 @@ export class DatabaseInterface {
 		return rows;
 	}
 
+	/** remember() that also lasts for a while in the session, as upstream's SessionCache does for facts about the account. */
+	rememberAccount<T>(key: string, compute: () => Promise<T>): Promise<T> {
+		return this.remember(key, async () => {
+			const { facts } = this.accountFacts();
+			if (Object.hasOwn(facts, key)) {
+				return facts[key] as T;
+			}
+			const value = await compute();
+			this.storeAccountFact(key, value);
+			return value;
+		});
+	}
+
+	/** fetchResult() for a status that needs a privilege of its own. An account without it is not asked again on every page. */
+	async fetchStatus(sql: string): Promise<DbiRow[]> {
+		const key = `denied ${sql}`;
+		if (Object.hasOwn(this.accountFacts().facts, key)) {
+			return [];
+		}
+		const rows = await this.fetchResult(sql);
+		if (this.lastError?.errno === ER_SPECIFIC_ACCESS_DENIED_ERROR) {
+			this.storeAccountFact(key, true);
+		}
+		return rows;
+	}
+
 	/** DatabaseInterface::getVariable(). */
 	async getVariable(name: string, type: number = GETVAR_SESSION): Promise<DbiValue | false> {
 		let modifier = '';
@@ -721,12 +776,27 @@ export class DatabaseInterface {
 	}
 
 	async selectDb(database: string): Promise<boolean> {
+		if (database !== '' && database === this.database) {
+			this.lastError = null;
+			return true;
+		}
 		let sql = `USE ${backquote(database)}`;
 		// mysqli's COM_INIT_DB fails an empty name with ER_NO_DB_ERROR, which MariaDB's SHOW WARNINGS still reports after a table-less SELECT.
 		if (database === '') {
 			sql = 'SIGNAL SQLSTATE \'3D000\' SET MYSQL_ERRNO = 1046, MESSAGE_TEXT = \'No database selected\'';
 		}
-		return (await this.tryQuery(sql, false)) !== false;
+		if (await this.tryQuery(sql, false) === false) {
+			return false;
+		}
+		this.database = database;
+		return true;
+	}
+
+	/** SELECT DATABASE(), or false before one was chosen. */
+	async currentDatabase(): Promise<DbiValue | false> {
+		await this.connect();
+		// The server may spell a name it was given differently, so only the absence of one is known here.
+		return this.database === null ? false : this.fetchValue('SELECT DATABASE()');
 	}
 
 	escapeString(value: string): string {
@@ -979,13 +1049,21 @@ export class DatabaseInterface {
 
 	/** DatabaseInterface::getColumns(). */
 	async getColumns(database: string, table: string, full = false): Promise<Map<string, DbiRow>> {
-		const fields = await this.fetchResult(getColumnsSql(database, table, null, full), 'Field');
+		// Pages ask for both forms, so the full one answers the other too.
+		const fields = await this.fetchResult(getColumnsSql(database, table, null, true), 'Field');
+		if (!full) {
+			for (const field of fields.values()) {
+				delete field.Collation;
+				delete field.Privileges;
+				delete field.Comment;
+			}
+		}
 		return this.attachIndexInfoToColumns(database, table, fields);
 	}
 
 	/** DatabaseInterface::getColumnNames(). */
 	async getColumnNames(database: string, table: string): Promise<string[]> {
-		const names = await this.fetchResult<string>(getColumnsSql(database, table), null, 'Field');
+		const names = await this.fetchResult<string>(getColumnsSql(database, table, null, true), null, 'Field');
 		return names.map(String);
 	}
 

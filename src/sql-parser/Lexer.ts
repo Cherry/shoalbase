@@ -12,6 +12,8 @@ type LexerInput = string | string[];
 
 const DEFAULT_DELIMITER = ';';
 
+const OPERATOR_STARTS = new Set(Object.keys(Context.OPERATORS).map(operator => operator[0]));
+
 const isDigit = (character: string): boolean => character >= '0' && character <= '9';
 
 const isLetter = (character: string): boolean => (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
@@ -321,6 +323,10 @@ export class Lexer extends Core<LexerException> {
 	}
 
 	parseOperator(): Token | null {
+		// Most tokens are words, which would otherwise be tried at every length an operator can have.
+		if (!OPERATOR_STARTS.has(this.at(this.last))) {
+			return null;
+		}
 		let token = '';
 		let ret: Token | null = null;
 		let iEnd = this.last;

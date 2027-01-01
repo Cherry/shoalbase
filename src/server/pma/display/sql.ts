@@ -540,7 +540,7 @@ export class Sql {
 		if (db === '') {
 			return false;
 		}
-		const current = await this.context.dbi.fetchValue('SELECT DATABASE()');
+		const current = await this.context.dbi.currentDatabase();
 		return !isEmpty(current) && db !== current;
 	}
 

@@ -69,7 +69,12 @@ export function htmlspecialchars(value: unknown): string {
 
 /** PHP's urlencode(): spaces become "+" and only alphanumerics plus "-_." stay literal. */
 export function urlencode(value: unknown): string {
-	return encodeURIComponent(phpString(value))
+	const text = phpString(value);
+	// Most names and many values in links need no encoding, and a page can have thousands of them.
+	if (/^[\w.-]*$/.test(text)) {
+		return text;
+	}
+	return encodeURIComponent(text)
 		.replaceAll(/[!'()*~]/g, character => `%${(character.codePointAt(0) as number).toString(16).toUpperCase()}`)
 		.replaceAll('%20', '+');
 }

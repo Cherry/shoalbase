@@ -23,7 +23,7 @@ export async function loadReplicationInfo(context: PmaContext, connection: unkno
 	const { dbi } = context;
 	await dbi.connect();
 	const flavour = { isMariaDB: dbi.isMariaDB(), version: dbi.getVersion() };
-	const primaryStatus = await dbi.fetchResult(showBinLogStatusStatement(flavour));
+	const primaryStatus = await dbi.fetchStatus(showBinLogStatusStatement(flavour));
 	let multiPrimaryStatus: DbiRow[] = [];
 	if (typeof connection === 'string' && connection !== '' && connection !== '0' && flavour.isMariaDB) {
 		let sql = 'SHOW ALL SLAVES STATUS';
@@ -35,7 +35,7 @@ export async function loadReplicationInfo(context: PmaContext, connection: unkno
 			await dbi.query(`SET @@default_master_connection = '${dbi.escapeString(connection)}'`);
 		}
 	}
-	const replicaStatus = await dbi.fetchResult(showReplicaStatusStatement(flavour));
+	const replicaStatus = await dbi.fetchStatus(showReplicaStatusStatement(flavour));
 	return {
 		primaryStatus,
 		replicaStatus,

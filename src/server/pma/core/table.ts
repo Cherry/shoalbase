@@ -98,20 +98,16 @@ export class Table {
 		return (Array.isArray(engine) ? engine : [engine]).includes(current);
 	}
 
-	/** Table::isView(): from the cached status when present, else information_schema.VIEWS. */
+	/** Table::isView(). Upstream asks information_schema.VIEWS when no status is cached, but every page with a table needs its status anyway. */
 	async isView(): Promise<boolean> {
 		if (isEmptyName(this.dbName) || isEmptyName(this.name)) {
 			return false;
 		}
-		if (this.dbi.getCachedTableContent(this.dbName, this.name) !== undefined || this.context.config.Server.DisableIS) {
-			const type = await this.getStatusInfo('TABLE_TYPE');
-			return type === 'VIEW' || type === 'SYSTEM VIEW';
-		}
-		if (this.dbName === 'information_schema') {
+		if (this.dbName === 'information_schema' && this.dbi.getCachedTableContent(this.dbName, this.name) === undefined && !this.context.config.Server.DisableIS) {
 			return true;
 		}
-		const views = await this.dbi.fetchResult(this.viewsQuery());
-		return views.length > 0;
+		const type = await this.getStatusInfo('TABLE_TYPE');
+		return type === 'VIEW' || type === 'SYSTEM VIEW';
 	}
 
 	/** Table::isUpdatableView(). */

@@ -342,6 +342,11 @@ async function zoomSearch(context: ControllerContext): Promise<Response> {
 	}
 	const columnNamesHashes = Object.fromEntries(info.columnNames.map(name => [name, md5(name)]));
 	const columnDataTypes = info.columnTypes.map(type => type.replace(/\(.*/s, '').toUpperCase());
+	// Rendering cannot wait for queries, so the template's get_foreign_data() calls run before it.
+	const foreignData = new Map<string, unknown>();
+	for (const name of info.columnNames) {
+		foreignData.set(name, toTwigValue(await getForeignData(context, info.foreigners, name, false, '', '')));
+	}
 	response.addHTML(await render(context, 'table/zoom_search/result_form', {
 		db: context.db,
 		table: context.table,
@@ -358,7 +363,7 @@ async function zoomSearch(context: ControllerContext): Promise<Response> {
 		foreign_max_limit: config.ForeignKeyMaxLimit,
 	}, {
 		functionOverrides: {
-			get_foreign_data: async (foreigners: unknown, field: unknown) => toTwigValue(await getForeignData(context, foreigners as Foreigners, String(field), false, '', '')),
+			get_foreign_data: (_foreigners: unknown, field: unknown) => foreignData.get(String(field)),
 		},
 	}));
 	return response.response();

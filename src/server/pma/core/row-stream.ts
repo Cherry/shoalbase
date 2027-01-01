@@ -72,7 +72,7 @@ export class RowStream {
 			});
 	}
 
-	private addRow(row: (Buffer | null)[]): void {
+	private addRow(row: (Buffer | string | null)[]): void {
 		this.rows.push(row.map((value, index) => decodeValue(value, this.fields[index])));
 		this.size += row.length * VALUE_OVERHEAD;
 		for (const value of row) {

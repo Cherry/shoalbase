@@ -73,8 +73,8 @@ The Worker is reachable by anyone who finds its URL. It refuses an address after
 
 - **Put it behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/)**, or another sign-in of your own, on every hostname it answers on. Version preview URLs are turned off in `wrangler.jsonc`, since each old version would stay reachable on its own hostname with the same secrets.
 - **Use `"ssl": true` for every server.** Without it, queries and results cross the internet in plain text.
-- **Place it near the database.** A page runs 5 to 20 queries one after another, so the distance between the Worker and the database decides how fast it feels. Uncomment `placement` in `wrangler.jsonc` and name the region or host closest to the database.
-- **Use the paid Workers plan.** A page takes 50 to 150 ms of CPU time, more than the free plan allows. Big imports and exports can need more than the default 30 seconds; raise [`limits.cpu_ms`](https://developers.cloudflare.com/workers/wrangler/configuration/#limits) in `wrangler.jsonc` if they stop halfway.
+- **Place it near the database.** A page runs 2 to 12 queries one after another, so the distance between the Worker and the database decides how fast it feels. Uncomment `placement` in `wrangler.jsonc` and name the region or host closest to the database.
+- **Use the paid Workers plan.** Most pages take 10 to 60 ms of CPU time, and one with hundreds of rows over 100 ms, which is more than the free plan allows. Big imports and exports can need more than the default 30 seconds; raise [`limits.cpu_ms`](https://developers.cloudflare.com/workers/wrangler/configuration/#limits) in `wrangler.jsonc` if they stop halfway.
 - **Know what logs hold.** phpMyAdmin puts SQL in some URLs, so request logs (Workers Logs, Logpush, a proxy in front) can contain it.
 - **Use `mysqldump` for the biggest jobs.** Imports take files up to 95 MiB, compressed or not, and exports are streamed, so their size is not limited by memory. A few formats still are; see the known differences in [docs/PARITY.md](docs/PARITY.md).
 
@@ -104,7 +104,7 @@ The app is shaped like phpMyAdmin's docroot behind Apache:
 
 Controllers live in `src/server/pma/controllers/**`. Each module exports `controllers`, keyed by the upstream controller class, and the dispatcher discovers them. The shared foundation (request context, `DatabaseInterface`, `ResponseRenderer`, session, and the Table, Index, Util and Generator ports) is described in `src/server/pma/core/README.md`. The SQL parser port is in `src/sql-parser`.
 
-Pages render phpMyAdmin's own Twig templates (`vendor/phpmyadmin-5.2.3/templates`) with Twing. `npm run templates` precompiles them to ASTs at build time, because parsing them at runtime would need `eval`, which Workers forbid. It runs automatically before build, dev, test and lint.
+Pages render phpMyAdmin's own Twig templates (`vendor/phpmyadmin-5.2.3/templates`). `npm run templates` parses them with Twing and compiles them to plain JavaScript functions at build time, so the Worker ships no template engine. Templates cannot wait for anything: what they ask of the database has to be loaded before rendering. It runs automatically before build, dev, test and lint.
 
 ### Authentication and connections
 

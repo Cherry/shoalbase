@@ -76,6 +76,23 @@ const arraySlice = <T>(list: T[], offset: number, length: number): T[] => {
 	return list.slice(start, start + length);
 };
 
+interface DatabasePage {
+	names: string[];
+	/** How many first-level groups there are on all pages. */
+	groups: number;
+}
+
+/** The databases of one page of the tree. The connection remembers the answer, so asking again is free. */
+async function databasePage({ dbi, config }: PmaContext, searchClause: string, pos: number): Promise<DatabasePage> {
+	const separator = config.NavigationTreeDbSeparator;
+	const rows = await dbi.fetchResult(databaseListQuery(separator, searchClause, pos, toInt(config.FirstLevelNavigationItems)));
+	let groups = rows.at(0)?.group_count;
+	if (groups === undefined) {
+		groups = String(await dbi.fetchValue(databaseCountQuery(separator, searchClause)));
+	}
+	return { names: rows.map(row => row.SCHEMA_NAME ?? ''), groups: toInt(groups) };
+}
+
 class NavigationTree {
 	/** NavigationTree::__construct(), whose privilege check and database position need queries. */
 	static async create(context: PmaContext, state: TemplateStateInput): Promise<NavigationTree> {
@@ -100,6 +117,11 @@ class NavigationTree {
 			return 0;
 		}
 		const { config } = context;
+		// Few servers have more than one page, and then the database is on the first.
+		const { groups } = await databasePage(context, '', 0);
+		if (groups < toInt(config.FirstLevelNavigationItems)) {
+			return 0;
+		}
 		return toInt(await context.dbi.fetchValue(databasePositionQuery(config.NavigationTreeDbSeparator, toInt(config.FirstLevelNavigationItems), context.db)));
 	}
 
@@ -185,6 +207,10 @@ class NavigationTree {
 		if (node.kind === 'NodeTable') {
 			return this.tablePresence(node, type);
 		}
+		if (searchClause === this.searchClause) {
+			const page = await databasePage(this.context, searchClause, this.pos);
+			return page.groups;
+		}
 		return toInt(await dbi.fetchValue(databaseCountQuery(config.NavigationTreeDbSeparator, searchClause)));
 	}
 
@@ -234,11 +260,10 @@ class NavigationTree {
 
 	/** NavigationTree::buildPath(): all databases of the page, then each requested branch. */
 	private async buildPath(): Promise<NavNode | boolean> {
-		const { dbi, config } = this.context;
 		let result: NavNode | boolean = this.tree;
-		const sql = databaseListQuery(config.NavigationTreeDbSeparator, this.searchClause, this.pos, toInt(config.FirstLevelNavigationItems));
-		for (const database of await dbi.fetchResult<string | null>(sql)) {
-			this.tree.addChild(this.factory.create('NodeDatabase', database ?? ''));
+		const { names } = await databasePage(this.context, this.searchClause, this.pos);
+		for (const database of names) {
+			this.tree.addChild(this.factory.create('NodeDatabase', database));
 		}
 		for (const [key, path] of this.aPath.entries()) {
 			result = await this.buildPathPart(path, this.pos2Name[key] ?? '', this.pos2Value[key] ?? 0, this.pos3Name[key] ?? '', this.pos3Value[key] ?? 0);
