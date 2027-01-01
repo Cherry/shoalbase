@@ -101,6 +101,10 @@ export function backquote(value: unknown): string {
 	if (name === '' || name === '*') {
 		return name;
 	}
+	// Hardly any name has one, and result pages quote several names for every row.
+	if (!name.includes('`')) {
+		return `\`${name}\``;
+	}
 	return `\`${name.replaceAll('`', '``')}\``;
 }
 

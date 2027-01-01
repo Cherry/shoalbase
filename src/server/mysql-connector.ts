@@ -20,6 +20,7 @@ import {
 	splitPackets,
 } from '~/lib/server-identity';
 import { type TlsConnection, type TlsPeer, connectTls } from '~/lib/tls/client';
+import { readRowsAsText } from '~/server/text-rows';
 
 const CONNECT_TIMEOUT_MS = 10000;
 
@@ -254,6 +255,7 @@ export const connectFromWorker: MysqlConnector = (settings: ConnectionSettings) 
 		// MySQL 8 accounts cannot sign in without TLS otherwise; PHP's mysqlnd fetches the key by itself too.
 		allowPublicKeyRetrieval: !settings.ssl,
 	});
+	readRowsAsText(connection);
 	// eslint-disable-next-line antislop/no-chained-type-assertions -- mysql2's typings omit the internal startTLS() that is replaced here to upgrade the Worker socket.
 	(connection as unknown as { startTLS: (onSecure: TlsCallback) => void; }).startTLS = async (onSecure) => {
 		try {

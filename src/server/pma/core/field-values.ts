@@ -5,19 +5,30 @@ import type { FieldPacket } from 'mysql2/promise';
 
 export type DbiValue = string | null;
 
-// JSON arrives with the binary charset but is UTF-8 text, which PHP treats as an ordinary string.
-export function decodeValue(value: Buffer | null, field: FieldPacket): DbiValue {
-	if (value === null) {
-		return null;
-	}
+/** Whether a value is bytes, not text. JSON arrives with the binary charset but is UTF-8 text, which PHP treats as an ordinary string. */
+export function isBinaryField(field: FieldPacket): boolean {
+	return field.columnType === MysqlType.BIT || (field.characterSet === BINARY_CHARSET && field.columnType !== MysqlType.JSON);
+}
+
+/** A binary value from its bytes, one per character. */
+export function binaryValue(bytes: string, field: FieldPacket): string {
 	// mysqlnd hands BIT columns of text-protocol results to PHP as decimal integer strings.
 	if (field.columnType === MysqlType.BIT) {
-		return BigInt(`0x${value.toString('hex') || '0'}`).toString();
+		let number = 0n;
+		for (const byte of bytes) {
+			number = (number * 256n) + BigInt(byte.codePointAt(0) as number);
+		}
+		return number.toString();
 	}
-	if (field.characterSet === BINARY_CHARSET && field.columnType !== MysqlType.JSON) {
-		return value.toString('latin1');
+	return bytes;
+}
+
+/** A value of a row; those of a connection with readRowsAsText() are strings already. */
+export function decodeValue(value: Buffer | string | null, field: FieldPacket): DbiValue {
+	if (value === null || typeof value === 'string') {
+		return value;
 	}
-	return value.toString('utf8');
+	return isBinaryField(field) ? binaryValue(value.toString('latin1'), field) : value.toString('utf8');
 }
 
 export function toFieldMetadata(field: FieldPacket): FieldMetadata {

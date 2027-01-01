@@ -255,35 +255,6 @@ type Row = Record<string, string | null>;
 
 const compareKeys = (left: string, right: string): number => strcmp(left, right);
 
-/**
- * HomeController's charset list: Charsets::getCharsets() and getCollations(), both ksort()ed by name,
- * with the collation matching $collation_connection marked as selected.
- */
-export function buildCharsetList(charsetRows: Row[], collationRows: Row[], selected: string): CharsetEntry[] {
-	const charsets = new Map<string, string>();
-	for (const row of charsetRows) {
-		charsets.set(row.Charset ?? '', row.Description ?? '');
-	}
-	const collations = new Map<string, Set<string>>();
-	for (const row of collationRows) {
-		const charset = row.Charset ?? '';
-		const names = collations.get(charset) ?? new Set<string>();
-		names.add(row.Collation ?? '');
-		collations.set(charset, names);
-	}
-	return charsets.keys().toArray().toSorted(compareKeys)
-		.map((charset) => {
-			const names = (collations.get(charset) ?? new Set<string>()).values().toArray().toSorted(compareKeys);
-			return {
-				name: charset,
-				description: charsets.get(charset) as string,
-				collations: names.map((name) => {
-					return { name, description: collationDescription(name), is_selected: name === selected };
-				}),
-			};
-		});
-}
-
 const isYes = (value: string | null | undefined): boolean => value === 'Yes' || value === '1';
 
 /** Charsets\Charset, for templates that call its getters. */
@@ -386,4 +357,18 @@ export function collationsFromRows(rows: Row[]): Map<string, Map<string, Collati
 		byCharset.set(charset, new Map([...collations].toSorted(([left], [right]) => compareKeys(left, right))));
 	}
 	return byCharset;
+}
+
+/** The charset list of the home page and the database form, with the `selected` collation marked. */
+export function buildCharsetList(charsets: Map<string, Charset>, collations: Map<string, Map<string, Collation>>, selected: string): CharsetEntry[] {
+	return charsets.values().map((charset) => {
+		const names = collations.get(charset.getName()) ?? new Map<string, Collation>();
+		return {
+			name: charset.getName(),
+			description: charset.getDescription(),
+			collations: names.values().map((collation) => {
+				return { name: collation.getName(), description: collation.getDescription(), is_selected: collation.getName() === selected };
+			}).toArray(),
+		};
+	}).toArray();
 }

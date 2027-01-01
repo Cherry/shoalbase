@@ -2,6 +2,20 @@
 
 const encoder = new TextEncoder();
 
+/** A string's UTF-8 bytes. Sorting a list asks for them many times, and calling the encoder for every short name is slow. */
+function bytesOf(text: string): ArrayLike<number> {
+	const bytes: number[] = [];
+	for (let index = 0; index < text.length; index++) {
+		// eslint-disable-next-line unicorn/prefer-code-point -- anything but ASCII goes to the encoder.
+		const unit = text.charCodeAt(index);
+		if (unit > 0x7F) {
+			return encoder.encode(text);
+		}
+		bytes.push(unit);
+	}
+	return bytes;
+}
+
 const isDigit = (byte: number): boolean => byte >= 0x30 && byte <= 0x39;
 
 // C isspace(): space, \t, \n, \v, \f and \r.
@@ -12,10 +26,10 @@ const asciiUpper = (byte: number): number => (byte >= 0x61 && byte <= 0x7A ? byt
 const asciiLower = (byte: number): number => (byte >= 0x41 && byte <= 0x5A ? byte + 0x20 : byte);
 
 // Reads past the end as NUL, like the C original reading a zend_string's terminator.
-const at = (bytes: Uint8Array, index: number): number => bytes[index] ?? 0;
+const at = (bytes: ArrayLike<number>, index: number): number => bytes[index] ?? 0;
 
 interface Cursor {
-	bytes: Uint8Array;
+	bytes: ArrayLike<number>;
 	pos: number;
 }
 
@@ -85,8 +99,8 @@ function compareDigitRuns(left: Cursor, right: Cursor): number | null {
 
 /** strnatcmp_ex() from ext/standard/strnatcmp.c (PHP 8.2+, ASCII-only case folding). */
 function naturalCompare(leftText: string, rightText: string, foldCase: boolean): number {
-	const leftCursor: Cursor = { bytes: encoder.encode(leftText), pos: 0 };
-	const rightCursor: Cursor = { bytes: encoder.encode(rightText), pos: 0 };
+	const leftCursor: Cursor = { bytes: bytesOf(leftText), pos: 0 };
+	const rightCursor: Cursor = { bytes: bytesOf(rightText), pos: 0 };
 	if (leftCursor.bytes.length === 0 || rightCursor.bytes.length === 0) {
 		return Math.sign(leftCursor.bytes.length - rightCursor.bytes.length);
 	}
@@ -134,11 +148,12 @@ export function strnatcasecmp(left: string, right: string): number {
 	return naturalCompare(left, right, true);
 }
 
-function compareBytes(left: Uint8Array, right: Uint8Array): number {
+function compareBytes(left: ArrayLike<number>, right: ArrayLike<number>, fold = (byte: number): number => byte): number {
 	const length = Math.min(left.length, right.length);
 	for (let index = 0; index < length; index++) {
-		if (left[index] !== right[index]) {
-			return Math.sign(left[index] - right[index]);
+		const difference = fold(left[index]) - fold(right[index]);
+		if (difference !== 0) {
+			return Math.sign(difference);
 		}
 	}
 	return Math.sign(left.length - right.length);
@@ -146,12 +161,12 @@ function compareBytes(left: Uint8Array, right: Uint8Array): number {
 
 /** strcmp(), normalised to -1, 0 or 1. */
 export function strcmp(left: string, right: string): number {
-	return compareBytes(encoder.encode(left), encoder.encode(right));
+	return compareBytes(bytesOf(left), bytesOf(right));
 }
 
 /** strcasecmp(): ASCII-only case folding, as in PHP 8.2+. */
 export function strcasecmp(left: string, right: string): number {
-	return compareBytes(encoder.encode(left).map(byte => asciiLower(byte)), encoder.encode(right).map(byte => asciiLower(byte)));
+	return compareBytes(bytesOf(left), bytesOf(right), asciiLower);
 }
 
 // PHP 8 numeric strings allow surrounding whitespace, a sign, a fraction and an exponent.

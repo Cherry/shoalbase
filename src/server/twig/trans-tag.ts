@@ -11,11 +11,10 @@ import {
 	createPrintNode,
 } from 'twing';
 
+import { TRANS_FUNCTION } from './helpers.ts';
 import { type TransSegment, buildTransMessage } from '../../lib/twig/i18n.ts';
 import { phpTrim } from '../../lib/twig/php.ts';
 
-/** Runtime function the tag compiles to; registered by the environment. */
-export const TRANS_FUNCTION = '_pma_trans';
 
 const forkTags = ['plural', 'context', 'notes', 'endtrans'];
 

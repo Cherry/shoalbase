@@ -1,0 +1,5 @@
+# Without this every page load asks again about each script and style sheet, where the browser of an Apache install reuses them.
+/js/*
+  Cache-Control: public, max-age=86400
+/themes/*
+  Cache-Control: public, max-age=86400

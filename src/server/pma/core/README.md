@@ -69,7 +69,7 @@ Ports of the upstream classes every controller family needs. Look here before wr
 - `src/lib/pma/util.ts`: `formatByteDown`, `formatNumber`, `numberFormat`, `phpRound`, `localisedDate`, `timespanFormat`, `getFormattedMaximumUploadSize`, `getUrlForOption`, `getScriptNameForOption` and `getTitleForTarget`.
 - `src/lib/pma/generator.ts`: `linkOrButton` and `sortableTableHeader`.
 - These Twig functions are registered: `link_or_button`, `sortable_table_header`, `format_byte_down`, `format_number`, `localised_date`, `timespan_format`, `get_name` and `get_description`.
-- `renderTemplate` runs templates with `twig/php-loop-scope.ts`, so a variable first set inside a `{% for %}` loop is gone after it, as in Twig (Twing alone keeps it; `table/chart/tbl_chart.twig` depends on this).
+- `renderTemplate` runs templates that `twig/compile.ts` compiled at build time. They are synchronous, so load everything a template's functions need before rendering and pass it in `functionOverrides`. A variable first set inside a `{% for %}` loop is gone after it, as in Twig (`table/chart/tbl_chart.twig` depends on this).
 
 ## Responses (`response.ts`)
 

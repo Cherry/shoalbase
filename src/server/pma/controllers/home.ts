@@ -1,5 +1,5 @@
 // Port of Controllers\HomeController (route /): the start page with settings, appearance and phpMyAdmin links.
-import { CHARSETS_QUERY, buildCharsetList, collationsQuery } from '../../../lib/pma/charsets.ts';
+import { buildCharsetList } from '../../../lib/pma/charsets.ts';
 import { PMA_VERSION } from '../../../lib/pma/header.ts';
 import { configStorageMessage, hasServerSelection, requirementErrors } from '../../../lib/pma/home.ts';
 import { languageDisplayName, sortedLanguages } from '../../../lib/pma/languages.ts';
@@ -8,6 +8,7 @@ import { getCommon, getFromRoute } from '../../../lib/twig/url.ts';
 import { configuredServers } from '../../auth-runtime.ts';
 import { renderTemplate } from '../../twig/render.ts';
 import { createTemplateState, toGeneratorState } from '../../twig/state.ts';
+import { getCharsets, getCollations } from '../core/charsets.ts';
 import { renderServerSelect } from '../shell/navigation.ts';
 
 import type { PmaContext } from '../core/context.ts';
@@ -49,9 +50,7 @@ export async function homeController(context: PmaContext): Promise<Response> {
 	let charsets: ReturnType<typeof buildCharsetList> = [];
 	if (server > 0) {
 		await dbi.getUserPrivileges();
-		const charsetResult = await dbi.query(CHARSETS_QUERY);
-		const collationResult = await dbi.query(collationsQuery(dbi.isMariaDB(), dbi.getVersion()));
-		charsets = buildCharsetList(charsetResult.fetchAllAssoc(), collationResult.fetchAllAssoc(), dbi.collationConnection);
+		charsets = buildCharsetList(await getCharsets(context), await getCollations(context), dbi.collationConnection);
 	}
 
 	let availableLanguages: Record<string, () => unknown>[] = [];

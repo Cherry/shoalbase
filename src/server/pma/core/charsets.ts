@@ -1,4 +1,5 @@
-// Port of PhpMyAdmin\Charsets: the server's character sets and collations, loaded once per request like its static cache.
+// Port of PhpMyAdmin\Charsets: the server's character sets and collations, which the Worker remembers for each server.
+import { rememberServerFact } from './server-facts.ts';
 import {
 	CHARSETS_QUERY,
 	Charset,
@@ -10,47 +11,33 @@ import {
 
 import type { PmaContext } from './context.ts';
 
-interface Loaded {
-	charsets?: Map<string, Charset>;
-	collations?: Map<string, Map<string, Collation>>;
-}
-
-const loaded = new WeakMap<PmaContext, Loaded>();
-
-function cache(context: PmaContext): Loaded {
-	let entry = loaded.get(context);
-	if (entry === undefined) {
-		entry = {};
-		loaded.set(context, entry);
-	}
-	return entry;
+/** Every account may read these lists, and they are over a thousand rows on current versions. */
+async function loadOnce<T>(context: PmaContext, name: string, load: () => Promise<T>): Promise<T> {
+	const { dbi } = context;
+	await dbi.connect();
+	return rememberServerFact([name, context.server, dbi.getVersionString(), dbi.getVersionComment()].join('\n'), load);
 }
 
 /** Charsets::getCharsets(): keyed by name, sorted. */
 export async function getCharsets(context: PmaContext): Promise<Map<string, Charset>> {
-	const entry = cache(context);
-	if (entry.charsets === undefined) {
+	return loadOnce(context, 'charsets', async () => {
 		const sql = context.config.Server.DisableIS ? 'SHOW CHARACTER SET' : CHARSETS_QUERY;
 		const result = await context.dbi.query(sql);
-		entry.charsets = charsetsFromRows(result.fetchAllAssoc());
-	}
-	return entry.charsets;
+		return charsetsFromRows(result.fetchAllAssoc());
+	});
 }
 
 /** Charsets::getCollations(): [charset][collation]. */
 export async function getCollations(context: PmaContext): Promise<Map<string, Map<string, Collation>>> {
-	const entry = cache(context);
-	if (entry.collations === undefined) {
+	return loadOnce(context, 'collations', async () => {
 		const { dbi } = context;
-		await dbi.connect();
 		let sql = collationsQuery(dbi.isMariaDB(), dbi.getVersion());
 		if (context.config.Server.DisableIS && !(dbi.isMariaDB() && dbi.getVersion() >= 101000)) {
 			sql = 'SHOW COLLATION';
 		}
 		const result = await dbi.query(sql);
-		entry.collations = collationsFromRows(result.fetchAllAssoc());
-	}
-	return entry.collations;
+		return collationsFromRows(result.fetchAllAssoc());
+	});
 }
 
 /** Charsets::findCollationByName(). */

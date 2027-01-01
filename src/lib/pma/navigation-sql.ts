@@ -15,10 +15,15 @@ export function databaseWhereClause(searchClause: string): string {
 	return where;
 }
 
-/** Node::getDataFromInfoSchema() with grouping: whole first-level groups of databases are paged. */
+/** Node::getPresence() with grouping: the number of first-level groups; the separator is not escaped upstream. */
+export function databaseCountQuery(separator: string, searchClause: string): string {
+	return `SELECT COUNT(*) FROM ( SELECT DISTINCT SUBSTRING_INDEX(SCHEMA_NAME, '${separator}', 1) DB_first_level FROM INFORMATION_SCHEMA.SCHEMATA ${databaseWhereClause(searchClause)}) t `;
+}
+
+/** Node::getDataFromInfoSchema() with grouping: whole first-level groups of databases are paged. Every row also carries databaseCountQuery()'s answer. */
 export function databaseListQuery(separator: string, searchClause: string, pos: number, maxItems: number): string {
 	return sprintf(
-		'SELECT `SCHEMA_NAME` FROM `INFORMATION_SCHEMA`.`SCHEMATA`, (SELECT DB_first_level'
+		'SELECT `SCHEMA_NAME`, (%5$s) AS `group_count` FROM `INFORMATION_SCHEMA`.`SCHEMATA`, (SELECT DB_first_level'
 		+ ' FROM ( SELECT DISTINCT SUBSTRING_INDEX(SCHEMA_NAME, \'%1$s\', 1) DB_first_level'
 		+ ' FROM INFORMATION_SCHEMA.SCHEMATA %2$s) t'
 		+ ' ORDER BY DB_first_level ASC LIMIT %3$d, %4$d) t2'
@@ -28,12 +33,8 @@ export function databaseListQuery(separator: string, searchClause: string, pos: 
 		databaseWhereClause(searchClause),
 		pos,
 		maxItems,
+		databaseCountQuery(separator, searchClause),
 	);
-}
-
-/** Node::getPresence() with grouping: the number of first-level groups; the separator is not escaped upstream. */
-export function databaseCountQuery(separator: string, searchClause: string): string {
-	return `SELECT COUNT(*) FROM ( SELECT DISTINCT SUBSTRING_INDEX(SCHEMA_NAME, '${separator}', 1) DB_first_level FROM INFORMATION_SCHEMA.SCHEMATA ${databaseWhereClause(searchClause)}) t `;
 }
 
 /** NavigationTree::getNavigationDbPos(): the first-level page that holds the current database. */

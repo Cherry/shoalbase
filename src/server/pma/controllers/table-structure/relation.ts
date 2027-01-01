@@ -32,6 +32,7 @@ import { withMysqlDie } from '../server/mysql-die.ts';
 import { getForeigners } from '../table-data/relation.ts';
 
 
+import type { TemplateState } from '../../../twig/state.ts';
 import type { PmaContext } from '../../core/context.ts';
 import type { DbiRow } from '../../core/dbi.ts';
 
@@ -180,6 +181,28 @@ async function existingForeignKeys(context: PmaContext): Promise<ExistingForeign
 	return foreigners.foreign_keys_data as ExistingForeignKey[] | undefined ?? [];
 }
 
+/** What the form's dropdowns look up in the database. Rendering cannot wait for queries, so they run before it. */
+async function foreignKeyLookups(context: PmaContext, foreignKeys: ExistingForeignKey[], storageEngine: string): Promise<TemplateState['functionOverrides']> {
+	const tablesByDb = new Map<string, string[]>();
+	const foreignTables = new Map<string, ForeignTable>();
+	const tableKey = (table: unknown, db: unknown): string => `${String(db)}\0${String(table)}`;
+	// The form ends with an empty row, which lists the tables of the current database.
+	for (const { ref_db_name: refDb, ref_table_name: refTable } of [...foreignKeys, {} as ExistingForeignKey]) {
+		const db = refDb ?? context.db;
+		if (!tablesByDb.has(db)) {
+			tablesByDb.set(db, await getTables(context, db, storageEngine));
+		}
+		const key = tableKey(refTable, db);
+		if (refTable && !foreignTables.has(key)) {
+			foreignTables.set(key, new ForeignTable(await Table.get(context, refTable, db).getUniqueColumns(false, false)));
+		}
+	}
+	return {
+		get_tables: db => tablesByDb.get(String(db)),
+		table_get: (table, db) => foreignTables.get(tableKey(table, db)),
+	};
+}
+
 export async function relationController(context: PmaContext): Promise<Response> {
 	const { config, dbi, response } = context;
 	const post = nestedParams(context.request.post);
@@ -215,18 +238,7 @@ export async function relationController(context: PmaContext): Promise<Response>
 		columnHashes[column.Field ?? ''] = md5(column.Field ?? '');
 	}
 	const engine = await table.getStorageEngine();
-	const tablesByDb = new Map<string, string[]>();
 	const flash = new FlashMessages(context.session.data);
-	const functionOverrides = {
-		get_tables: async (db: unknown, tableEngine: unknown) => {
-			const key = `${String(db)}\0${String(tableEngine)}`;
-			if (!tablesByDb.has(key)) {
-				tablesByDb.set(key, await getTables(context, String(db), String(tableEngine)));
-			}
-			return tablesByDb.get(key);
-		},
-		table_get: async (tableName: unknown, dbName: unknown) => new ForeignTable(await Table.get(context, String(tableName), String(dbName)).getUniqueColumns(false, false)),
-	};
 	response.addHTML(await render(context, 'table/relation/common_form', {
 		is_foreign_key_supported: await isForeignKeySupported(context, engine),
 		db: context.db,
@@ -243,7 +255,7 @@ export async function relationController(context: PmaContext): Promise<Response>
 		databases: await dbi.getDatabaseList(),
 		default_sliders_state: config.InitialSlidersState,
 		route: context.route,
-	}, { flashMessages: flash.getMessages(), functionOverrides }));
+	}, { flashMessages: flash.getMessages(), functionOverrides: await foreignKeyLookups(context, foreignKeys, storageEngine) }));
 	return response.response();
 }
 

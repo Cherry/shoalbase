@@ -144,21 +144,25 @@ function partitionsWhere(db: string, table: string): string {
 	return ` WHERE \`TABLE_SCHEMA\` = '${escapeString(db)}' AND \`TABLE_NAME\` = '${escapeString(table)}'`;
 }
 
+async function partitionRows(context: PmaContext, db: string, table: string): Promise<DbiRow[]> {
+	return context.dbi.fetchResult(`SELECT * FROM \`information_schema\`.\`PARTITIONS\`${partitionsWhere(db, table)}`);
+}
+
 /** Partition::getPartitions(). */
 export async function getPartitions(context: PmaContext, db: string, table: string): Promise<Partition[]> {
 	if (!await havePartitioning(context)) {
 		return [];
 	}
-	const rows = await context.dbi.fetchResult(`SELECT * FROM \`information_schema\`.\`PARTITIONS\`${partitionsWhere(db, table)}`) as DbiRow[];
-	return partitionsFromRows(rows);
+	return partitionsFromRows(await partitionRows(context, db, table));
 }
 
-/** Partition::getPartitionNames(). */
+/** Partition::getPartitionNames(), from the rows that getPartitions() needs on the same pages. */
 export async function getPartitionNames(context: PmaContext, db: string, table: string): Promise<(string | null)[]> {
 	if (!await havePartitioning(context)) {
 		return [];
 	}
-	return await context.dbi.fetchResult(`SELECT DISTINCT \`PARTITION_NAME\` FROM \`information_schema\`.\`PARTITIONS\`${partitionsWhere(db, table)}`) as (string | null)[];
+	const rows = await partitionRows(context, db, table);
+	return [...new Set(rows.map(row => row.PARTITION_NAME))];
 }
 
 /** Partition::getPartitionMethod(). */

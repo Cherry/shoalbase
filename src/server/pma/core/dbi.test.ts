@@ -25,7 +25,7 @@ const field = (name: string, columnType: number = MysqlType.VAR_STRING, characte
 };
 
 /** A mysql2 connection answering from a table of SQL strings, recording what was sent. */
-function fakeConnection(answers: Record<string, Answer>): { connection: Connection; sent: string[]; } {
+function fakeConnection(answers: Record<string, Answer>, greeting?: string): { connection: Connection; sent: string[]; } {
 	const sent: string[] = [];
 	const query = async ({ sql }: { sql: string; }) => {
 		sent.push(sql);
@@ -42,19 +42,21 @@ function fakeConnection(answers: Record<string, Answer>): { connection: Connecti
 		});
 		return [rows, fields];
 	};
-	return { connection: { query } as unknown as Connection, sent };
+	const connection = { query, connection: { _handshakePacket: { serverVersion: greeting } } };
+	return { connection: connection as unknown as Connection, sent };
 }
 
 const versionAnswer: Answer = { fields: [field('@@version'), field('@@version_comment')], rows: [['8.4.13', 'MySQL Community Server - GPL']] };
 const VERSION = 'SELECT @@version, @@version_comment, @@lower_case_table_names';
 
-function createDbi(answers: Record<string, Answer> = {}, sessionCache?: DatabaseInterfaceOptions['sessionCache']) {
-	const fake = fakeConnection({ [VERSION]: versionAnswer, ...answers });
+function createDbi(answers: Record<string, Answer> = {}, sessionCache?: DatabaseInterfaceOptions['sessionCache'], { server, greeting }: { server?: number; greeting?: string; } = {}) {
+	const fake = fakeConnection({ [VERSION]: versionAnswer, ...answers }, greeting);
 	const dbi = new DatabaseInterface({
 		connect: async () => fake.connection,
 		config: createConfig({ host: 'db', user: 'customer' }),
 		routeUrl: route => `index.php?route=${route}`,
 		sessionCache,
+		server,
 	});
 	return { dbi, sent: fake.sent };
 }
@@ -102,6 +104,71 @@ describe('DatabaseInterface', () => {
 		// Sent together, the lookup must still see the change that goes out before it.
 		await Promise.all([dbi.query('ALTER TABLE `t` DROP `id`'), dbi.fetchResult(columns)]);
 		expect(asked()).toBe(2);
+	});
+
+	it('asks a server for its version once, until it greets with another one', async () => {
+		const asks = async (server: number, greeting: string, answer: Answer = versionAnswer): Promise<boolean> => {
+			const { dbi, sent } = createDbi({ [VERSION]: answer }, undefined, { server, greeting });
+			await dbi.connect();
+			return sent.includes(VERSION);
+		};
+		expect(await asks(71, '8.4.13', { errno: 1053, message: 'Server shutdown in progress' })).toBe(true);
+		expect(await asks(71, '8.4.13')).toBe(true);
+		expect(await asks(71, '8.4.13')).toBe(false);
+		expect(await asks(72, '8.4.13')).toBe(true);
+		expect(await asks(71, '8.4.14')).toBe(true);
+	});
+
+	it('changes the database only when it is another one, or a statement may have changed or dropped it', async () => {
+		const missing = { errno: 1049, message: 'Unknown database' };
+		const { dbi, sent } = createDbi({ 'USE `missing`': missing, 'SELECT DATABASE()': { fields: [field('DATABASE()')], rows: [['a']] } });
+		expect(await dbi.currentDatabase()).toBe(false);
+		sent.length = 0;
+		await dbi.selectDb('a');
+		await dbi.query('SELECT 1');
+		expect(await dbi.selectDb('a')).toBe(true);
+		expect(await dbi.currentDatabase()).toBe('a');
+		expect(sent).toEqual(['USE `a`', 'SELECT 1', 'SELECT DATABASE()']);
+		sent.length = 0;
+		expect(await dbi.selectDb('missing')).toBe(false);
+		await dbi.selectDb('a');
+		await dbi.query('DROP DATABASE `a`');
+		await dbi.selectDb('a');
+		expect(sent).toEqual(['USE `missing`', 'USE `a`', 'DROP DATABASE `a`', 'USE `a`']);
+	});
+
+	it('keeps answers about a named database when another one is selected, and forgets those about the selected one', async () => {
+		const named = 'SHOW TABLES FROM `a`';
+		const selected = 'SHOW CREATE TABLE `t`';
+		const { dbi, sent } = createDbi();
+		await dbi.connect();
+		sent.length = 0;
+		for (const database of ['a', 'b']) {
+			await dbi.selectDb(database);
+			await dbi.fetchResult(named);
+			await dbi.fetchResult(selected);
+		}
+		expect(sent).toEqual(['USE `a`', named, selected, 'USE `b`', selected]);
+	});
+
+	it('does not repeat a status request the account was denied, until its privileges change', async () => {
+		const denied = 'SHOW SLAVE STATUS';
+		const other = 'SHOW MASTER STATUS';
+		const answers = { [denied]: { errno: 1227, message: 'Access denied' }, [other]: { errno: 2013, message: 'Lost connection' } };
+		const store = new Map<string, unknown>();
+		const ask = async (sql: string, before?: string): Promise<boolean> => {
+			const { dbi, sent } = createDbi(answers, store);
+			if (before !== undefined) {
+				await dbi.query(before);
+			}
+			expect(await dbi.fetchStatus(sql)).toEqual([]);
+			return sent.includes(sql);
+		};
+		expect(await ask(denied)).toBe(true);
+		expect(await ask(denied)).toBe(false);
+		expect(await ask(denied, 'GRANT REPLICATION CLIENT ON *.* TO `a`')).toBe(true);
+		expect(await ask(other)).toBe(true);
+		expect(await ask(other)).toBe(true);
 	});
 
 	it('sends lookups that change by themselves every time, and failed ones again', async () => {
@@ -239,7 +306,7 @@ describe('DatabaseInterface', () => {
 		const columnFields = [field('Field'), field('Key')];
 		const indexFields = [field('Key_name'), field('Non_unique'), field('Seq_in_index'), field('Column_name')];
 		const { dbi, sent } = createDbi({
-			'SHOW  COLUMNS FROM `d`.`t`': { fields: columnFields, rows: [['id', 'PRI'], ['title', 'MUL'], ['kind', ''], ['code', ''], ['note', '']] },
+			'SHOW FULL COLUMNS FROM `d`.`t`': { fields: columnFields, rows: [['id', 'PRI'], ['title', 'MUL'], ['kind', ''], ['code', ''], ['note', '']] },
 			'SHOW INDEXES FROM `d`.`t`': {
 				fields: indexFields,
 				rows: [['PRIMARY', '0', '1', 'id'], ['multi', '1', '1', 'title'], ['multi', '1', '2', 'kind'], ['pair', '0', '1', 'title'], ['pair', '0', '2', 'code']],

@@ -1,17 +1,22 @@
 // Template data for the server pages: Maps keep PHP's key order, and their values must become Twig arrays too.
-import { toTwigValue } from '../../twig/values.ts';
+import { isHash } from '../../twig/values.ts';
 
 /** toTwigValue() that also descends into Maps, so nested rows behave like PHP arrays. */
 export function deepTwigValue(value: unknown): unknown {
 	if (Array.isArray(value)) {
 		return value.map(item => deepTwigValue(item));
 	}
-	let converted = value;
-	if (!(value instanceof Map)) {
-		converted = toTwigValue(value);
+	let entries: Iterable<[unknown, unknown]>;
+	if (value instanceof Map) {
+		entries = value;
+	} else if (isHash(value)) {
+		entries = Object.entries(value);
+	} else {
+		return value;
 	}
-	if (converted instanceof Map) {
-		return new Map([...converted].map(([key, item]) => [key, deepTwigValue(item)]));
+	const converted = new Map<unknown, unknown>();
+	for (const [key, item] of entries) {
+		converted.set(key, deepTwigValue(item));
 	}
 	return converted;
 }

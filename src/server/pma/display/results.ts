@@ -141,22 +141,28 @@ function linkOrButtonPlain(state: LinkState, url: string, message: string, tagPa
 	return linkOrButtonFor(state, url, null, message, tagParams);
 }
 
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+
 /** mb_check_encoding($bytes, 'UTF-8') plus the control character check: the decoded text, or null to show hex. */
 function printableUtf8(bytes: string): string | null {
+	// eslint-disable-next-line no-control-regex -- upstream's own pattern for text that must be shown as hex, as far as it is ASCII.
+	if (/[\u{0}-\u{8}\v\f\u{E}-\u{1F}]/u.test(bytes)) {
+		// Nearly all binary data ends here, without the decoder having to throw.
+		return null;
+	}
 	let text: string;
 	try {
-		text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(bytes, 'latin1'));
+		text = strictUtf8.decode(Buffer.from(bytes, 'latin1'));
 	} catch {
 		return null;
 	}
-	// eslint-disable-next-line no-control-regex -- upstream's own pattern for text that must be shown as hex.
-	if (/[\u{0}-\u{8}\v\f\u{E}-\u{1F}\u{80}-\u{9F}]/u.test(text)) {
-		return null;
-	}
-	return text;
+	// The rest of upstream's pattern.
+	return /[\u{80}-\u{9F}]/u.test(text) ? null : text;
 }
 
 export class Results {
+	/** Every link of a row carries the same signed condition, and every row the same signed query. */
+	private readonly signatures = new Map<string, string>();
 	private props: ResultsProperties = {
 		unlimNumRows: 0,
 		fieldsMeta: [],
@@ -215,7 +221,12 @@ export class Results {
 	}
 
 	private sign(sqlQuery: string): string {
-		return signSqlQuery(this.context.session, sqlQuery);
+		let signature = this.signatures.get(sqlQuery);
+		if (signature === undefined) {
+			signature = signSqlQuery(this.context.session, sqlQuery);
+			this.signatures.set(sqlQuery, signature);
+		}
+		return signature;
 	}
 
 	private async state() {
@@ -1017,6 +1028,17 @@ export class Results {
 		const expressions = this.selectExpressions(analyzed);
 		const linkState = this.linkState();
 		const isAjax = this.context.response.isAjax;
+		// These are the same for every row.
+		const editText = this.actionLinkContent('b_edit', 'Edit');
+		const copyText = this.actionLinkContent('b_insrow', 'Copy');
+		const deleteText = this.actionLinkContent('b_drop', 'Delete');
+		const deleteGoto = this.route('/sql', {
+			db: this.db,
+			table: this.table,
+			sql_query: urlSqlQuery,
+			message_to_show: 'The row has been deleted.',
+			goto: this.goto === '' ? this.route('/table/sql') : this.goto,
+		});
 		let rowNumber = 0;
 		for (let row = result.fetchRow(); row !== null; row = result.fetchRow()) {
 			if (rowNumber !== 0 && repeatCells > 0 && rowNumber % repeatCells === 0) {
@@ -1055,10 +1077,10 @@ export class Results {
 						sql_signature: this.sign(urlSqlQuery),
 						goto: this.route('/sql'),
 					};
-					edit = { url: this.route('/table/change'), params, string: this.actionLinkContent('b_edit', 'Edit') };
-					copy = { url: this.route('/table/change'), params, string: this.actionLinkContent('b_insrow', 'Copy') };
+					edit = { url: this.route('/table/change'), params, string: editText };
+					copy = { url: this.route('/table/change'), params, string: copyText };
 				}
-				const del = await this.deleteAndKillLinks(whereClause, clauseIsUnique, urlSqlQuery, parts.del_lnk, row[0]);
+				const del = await this.deleteAndKillLinks(whereClause, clauseIsUnique, urlSqlQuery, parts.del_lnk, row[0], deleteText, deleteGoto);
 				links = {
 					position: POSITION_LEFT,
 					hasCheckbox: del.url !== null && parts.del_lnk !== KILL_PROCESS,
@@ -1088,24 +1110,17 @@ export class Results {
 	}
 
 	/** Results::getDeleteAndKillLinks(). */
-	private async deleteAndKillLinks(whereClause: string, clauseIsUnique: boolean, urlSqlQuery: string, deleteLink: string | null, processId: DbiValue): Promise<{ url: string | null; string: string | null; jsConf: string | null; params: Record<string, unknown> | null; }> {
+	private async deleteAndKillLinks(whereClause: string, clauseIsUnique: boolean, urlSqlQuery: string, deleteLink: string | null, processId: DbiValue, deleteText: string, deleteGoto: string): Promise<{ url: string | null; string: string | null; jsConf: string | null; params: Record<string, unknown> | null; }> {
 		if (deleteLink === DELETE_ROW) {
-			const gotoParams = {
-				db: this.db,
-				table: this.table,
-				sql_query: urlSqlQuery,
-				message_to_show: 'The row has been deleted.',
-				goto: this.goto === '' ? this.route('/table/sql') : this.goto,
-			};
 			const limit = clauseIsUnique ? '' : ' LIMIT 1';
 			const params = {
 				db: this.db,
 				table: this.table,
 				sql_query: `DELETE FROM ${backquote(this.table)} WHERE ${whereClause}${limit}`,
 				message_to_show: 'The row has been deleted.',
-				goto: this.route('/sql', gotoParams),
+				goto: deleteGoto,
 			};
-			return { url: this.route('/sql'), string: this.actionLinkContent('b_drop', 'Delete'), jsConf: `DELETE FROM ${this.table} WHERE ${whereClause}${limit}`, params };
+			return { url: this.route('/sql'), string: deleteText, jsConf: `DELETE FROM ${this.table} WHERE ${whereClause}${limit}`, params };
 		}
 		if (deleteLink === KILL_PROCESS) {
 			const gotoParams = { db: this.db, table: this.table, sql_query: urlSqlQuery, goto: this.route('/') };

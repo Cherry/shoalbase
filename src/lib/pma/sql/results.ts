@@ -682,12 +682,7 @@ function conditionValue(row: string | null, meta: FieldMetadata, fieldsCount: nu
 /** Util::getUniqueCondition(): [where clause, whether it is unique, condition array]. Mutates meta like upstream. */
 export function getUniqueCondition(fieldsMeta: FieldMetadata[], row: (string | null)[], options: UniqueConditionOptions): [string, boolean, Record<string, string>] {
 	const { forceUnique = false, restrictToTable = false, expressions = [] } = options;
-	let primaryKey = '';
-	let uniqueKey = '';
-	let nonPrimaryCondition = '';
-	const primaryKeyArray: Record<string, string> = {};
-	const uniqueKeyArray: Record<string, string> = {};
-	const nonPrimaryConditionArray: Record<string, string> = {};
+	const indexes: number[] = [];
 	for (const [index, meta] of fieldsMeta.entries()) {
 		if (meta.orgname === '') {
 			meta.orgname = meta.name;
@@ -707,37 +702,37 @@ export function getUniqueCondition(fieldsMeta: FieldMetadata[], row: (string | n
 		if (restrictToTable !== false && restrictToTable !== '' && restrictToTable !== meta.table) {
 			continue;
 		}
-		let conKey = `${backquote(meta.table)}.${backquote(meta.orgname)}`;
-		if (meta.isType(FieldType.REAL)) {
-			conKey = `CONCAT(${conKey})`;
-		}
-		const [value, condition] = conditionValue(row[index] ?? null, meta, fieldsMeta.length, conKey, ` ${conKey} `, options.escapeString);
-		if (value === null) {
-			continue;
-		}
-		const fullCondition = `${condition}${value} AND`;
-		if (meta.isPrimaryKey) {
-			primaryKey += fullCondition;
-			primaryKeyArray[conKey] = value;
-		} else if (meta.isUniqueKey) {
-			uniqueKey += fullCondition;
-			uniqueKeyArray[conKey] = value;
-		}
-		nonPrimaryCondition += fullCondition;
-		nonPrimaryConditionArray[conKey] = value;
+		indexes.push(index);
 	}
-	let preferred = '';
-	let conditionArray: Record<string, string> = {};
+	// Each condition covers the columns of its key only, so the values of the others, which can be long, are not even looked at.
+	const conditionOf = (isPart: (meta: FieldMetadata) => boolean): [string, Record<string, string>] => {
+		let clause = '';
+		const conditions: Record<string, string> = {};
+		for (const index of indexes) {
+			const meta = fieldsMeta[index];
+			if (!isPart(meta)) {
+				continue;
+			}
+			let conKey = `${backquote(meta.table)}.${backquote(meta.orgname)}`;
+			if (meta.isType(FieldType.REAL)) {
+				conKey = `CONCAT(${conKey})`;
+			}
+			const [value, condition] = conditionValue(row[index] ?? null, meta, fieldsMeta.length, conKey, ` ${conKey} `, options.escapeString);
+			if (value === null) {
+				continue;
+			}
+			clause += `${condition}${value} AND`;
+			conditions[conKey] = value;
+		}
+		return [clause, conditions];
+	};
 	let clauseIsUnique = true;
-	if (primaryKey !== '') {
-		preferred = primaryKey;
-		conditionArray = primaryKeyArray;
-	} else if (uniqueKey !== '') {
-		preferred = uniqueKey;
-		conditionArray = uniqueKeyArray;
-	} else if (!forceUnique) {
-		preferred = nonPrimaryCondition;
-		conditionArray = nonPrimaryConditionArray;
+	let [preferred, conditionArray] = conditionOf(meta => meta.isPrimaryKey);
+	if (preferred === '') {
+		[preferred, conditionArray] = conditionOf(meta => meta.isUniqueKey && !meta.isPrimaryKey);
+	}
+	if (preferred === '' && !forceUnique) {
+		[preferred, conditionArray] = conditionOf(() => true);
 		clauseIsUnique = false;
 	}
 	const whereClause = preferred.replace(/\s?AND$/, '').replaceAll(/^[\t\n\v\r\0 ]+|[\t\n\v\r\0 ]+$/g, '');

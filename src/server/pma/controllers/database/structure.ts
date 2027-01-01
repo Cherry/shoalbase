@@ -34,6 +34,7 @@ import { loadReplicationInfo } from '../server/replication-info.ts';
 import type { Collation } from '../../../../lib/pma/charsets.ts';
 import type { ReplicationSideInfo } from '../../../../lib/pma/server/replication-info.ts';
 import type { PmaContext } from '../../core/context.ts';
+import type { DbiValue } from '../../core/field-values.ts';
 
 type TableRow = Record<string, unknown>;
 
@@ -358,6 +359,11 @@ async function displayTableList(context: PmaContext, info: DbInfo, replicaInfo: 
 		databaseCollation = { name: collation.getName(), description: collation.getDescription() };
 		databaseCharset = collation.getCharset();
 	}
+	// The summary template asks for this only if it has a column for it.
+	let defaultEngine: DbiValue | false = false;
+	if (!(Number(config.PropertiesNumColumns) > 1)) {
+		defaultEngine = await dbi.fetchValue('SELECT @@default_storage_engine;');
+	}
 
 	return html + await renderTemplate('database/structure/table_header', twigVariables(tableHeader(structureTableRows, {
 		body_for_table_summary: {
@@ -377,8 +383,7 @@ async function displayTableList(context: PmaContext, info: DbInfo, replicaInfo: 
 			num_favorite_tables: config.NumFavoriteTables,
 			db: context.db,
 			properties_num_columns: config.PropertiesNumColumns,
-			// The summary template asks the server for its default storage engine itself.
-			dbi: { fetchValue: async (sql: string) => dbi.fetchValue(sql) },
+			dbi: { fetchValue: () => defaultEngine },
 			...flags,
 		},
 		check_all_tables: {

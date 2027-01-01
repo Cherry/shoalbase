@@ -8,12 +8,17 @@ function hasMethods(value: Record<string, unknown>): boolean {
 	return Object.values(value).some(item => typeof item === 'function');
 }
 
+/** Whether a value stands for a PHP array with keys, rather than for an object with methods. */
+export function isHash(value: unknown): value is Record<string, unknown> {
+	return isPlainObject(value) && !hasMethods(value);
+}
+
 /** Converts PHP-array-shaped data to Maps, keeping objects with methods (stand-ins for PHP objects) intact. */
 export function toTwigValue(value: unknown): unknown {
 	if (Array.isArray(value)) {
 		return value.map(item => toTwigValue(item));
 	}
-	if (isPlainObject(value) && !hasMethods(value)) {
+	if (isHash(value)) {
 		return new Map(Object.entries(value).map(([key, item]) => [key, toTwigValue(item)]));
 	}
 	return value;

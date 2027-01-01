@@ -107,7 +107,7 @@ export function createPmaContext(input: PmaContextInput): PmaContext {
 			session.data.cache = cache;
 		},
 	};
-	const dbi = new DatabaseInterface({ connect: input.connect, config, routeUrl: route => getFromRoute(urlState(), route), sessionCache });
+	const dbi = new DatabaseInterface({ connect: input.connect, config, routeUrl: route => getFromRoute(urlState(), route), sessionCache, server: auth.serverIndex });
 	// The renderer reads the context, so it is attached once the rest exists.
 	const context = {
 		request,

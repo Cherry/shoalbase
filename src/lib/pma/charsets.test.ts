@@ -76,7 +76,7 @@ describe('buildCharsetList', () => {
 			{ Collation: 'ascii_bin', Charset: 'ascii' },
 			{ Collation: 'utf8mb4_Z', Charset: 'utf8mb4' },
 		];
-		expect(buildCharsetList(charsets, collations, 'utf8mb4_unicode_ci')).toEqual([
+		expect(buildCharsetList(charsetsFromRows(charsets), collationsFromRows(collations), 'utf8mb4_unicode_ci')).toEqual([
 			{ name: 'ascii', description: 'US ASCII', collations: [{ name: 'ascii_bin', description: 'West European, binary', is_selected: false }] },
 			// A character set without collations still gets its (empty) group, as the home page shows.
 			{ name: 'utf8mb3', description: 'UTF-8 Unicode', collations: [] },
@@ -93,7 +93,7 @@ describe('buildCharsetList', () => {
 	});
 
 	it('treats missing columns as empty strings like Charset::fromServer()', () => {
-		expect(buildCharsetList([{ Charset: null, Description: null }], [{ Collation: null, Charset: null }], '')).toEqual([
+		expect(buildCharsetList(charsetsFromRows([{ Charset: null, Description: null }]), collationsFromRows([{ Collation: null, Charset: null }]), '')).toEqual([
 			{ name: '', description: '', collations: [{ name: '', description: 'Unknown', is_selected: true }] },
 		]);
 	});
